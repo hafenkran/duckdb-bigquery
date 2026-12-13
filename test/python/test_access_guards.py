@@ -9,12 +9,13 @@ Use run_mock_tests.py --suite access with an existing matching build. All creden
 are synthetic; metadata, OAuth and Storage Read endpoints run on loopback.
 """
 
-from pathlib import Path
+import json
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from mock_bigquery import DATASET, PROJECT, LocalBigQuery
+from mock_bigquery import DATASET, PROJECT, LocalBigQuery, sql_string
 
 
 class SQLLogicTests(unittest.TestCase):
@@ -219,6 +220,149 @@ class ExternalAccessTests(unittest.TestCase):
             self.assertIn('"answer":42', result.stdout)
             self.assertTrue(any(path == "/token" for _, path, _ in service.requests))
             self.assertEqual(len(service.execution_requests()), 1)
+
+    def test_authorized_attachment_reads_under_lock_with_original_credentials(self):
+        with LocalBigQuery(reject_auth=True) as service:
+            replacement = service.secret_sql(oauth=True).replace("CREATE TEMPORARY", "CREATE OR REPLACE TEMPORARY")
+            result = service.run_sql(
+                service.attach_sql(read_only=True, allow_with_external_access_disabled=True)
+                + "SET enable_external_access=false;\nSET lock_configuration=true;\n"
+                + replacement
+                + service.query_sql()
+                + service.query_sql(rest=False)
+                + f"SELECT answer FROM guarded.{DATASET}.target;"
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.count('"answer":42'), 3, result.stdout)
+            self.assertFalse(any(path == "/token" for _, path, _ in service.requests), service.requests)
+            self.assertEqual([name for name, _ in service.grpc_requests].count("ReadRows"), 2)
+
+    def test_attachment_cannot_be_authorized_after_lock(self):
+        with LocalBigQuery(reject_auth=True) as service:
+            result = service.run_sql(
+                "SET lock_configuration=true;\n" + service.attach_sql(allow_with_external_access_disabled=True),
+                oauth=True,
+            )
+            self.assert_denied(result, service)
+            self.assertIn("must be set before lock_configuration", result.stderr)
+
+    def test_attachment_authorization_requires_a_named_secret(self):
+        with LocalBigQuery(reject_auth=True) as service:
+            result = service.run_sql(
+                service.attach_sql(allow_with_external_access_disabled=True).replace(", SECRET guard_secret", ""),
+                oauth=True,
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("requires an explicit BigQuery SECRET", result.stderr)
+            self.assertEqual(service.requests, [])
+            self.assertEqual(service.grpc_requests, [])
+
+    def test_attachment_authorization_rejects_external_account_credentials(self):
+        with LocalBigQuery(reject_auth=True) as service:
+            credential_file = Path(service.temp) / "subject-token.txt"
+            credential_file.write_text("synthetic-subject-token", encoding="utf-8")
+            credential_json = json.dumps(
+                {
+                    "type": "external_account",
+                    "audience": "synthetic-audience",
+                    "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+                    "token_url": f"{service.endpoint}/token",
+                    "credential_source": {"file": str(credential_file)},
+                }
+            )
+            result = service.run_shell(
+                "CREATE TEMPORARY SECRET guard_secret (TYPE bigquery, "
+                f"EXTERNAL_ACCOUNT_JSON {sql_string(credential_json)});\n"
+                + service.attach_sql(allow_with_external_access_disabled=True)
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("does not support external account credentials", result.stderr)
+            self.assertEqual(service.requests, [])
+            self.assertEqual(service.grpc_requests, [])
+
+    def test_authorization_applies_only_to_the_attachment(self):
+        with LocalBigQuery() as service:
+            result = service.run_sql(
+                service.attach_sql(allow_with_external_access_disabled=True)
+                + "SET enable_external_access=false;\nSET lock_configuration=true;\n"
+                + service.query_sql(attached=False)
+            )
+            self.assert_denied(result, service)
+
+    def test_detaching_revokes_authorization_for_prepared_queries(self):
+        with LocalBigQuery() as service:
+            result = service.run_sql(
+                service.attach_sql(allow_with_external_access_disabled=True)
+                + "PREPARE guarded_query AS "
+                + service.query_sql()
+                + "SET enable_external_access=false;\nSET lock_configuration=true;\n"
+                + "DETACH guarded;\nEXECUTE guarded_query;"
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(len(service.requests), 1, service.requests)
+            self.assertTrue(service.requests[0][2].get("dryRun"), service.requests)
+            self.assertEqual(service.execution_requests(), [])
+            self.assertEqual(service.grpc_requests, [])
+
+    def test_authorized_read_only_attachment_still_rejects_execute(self):
+        with LocalBigQuery() as service:
+            result = service.run_sql(
+                service.attach_sql(read_only=True, allow_with_external_access_disabled=True)
+                + "SET enable_external_access=false;\nSET lock_configuration=true;\n"
+                + "SELECT * FROM bigquery_execute('guarded', 'SELECT 42');"
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("read-only", result.stderr)
+            self.assertEqual(service.requests, [])
+            self.assertEqual(service.grpc_requests, [])
+
+    def test_authorized_attachment_preserves_file_allowlists_and_spill(self):
+        with LocalBigQuery() as service:
+            allowed = Path(service.temp) / "allowed.txt"
+            allowed.write_text("allowed", encoding="utf-8")
+            allowed_dir = Path(service.temp) / "allowed-dir"
+            allowed_dir.mkdir()
+            in_directory = allowed_dir / "readable.txt"
+            in_directory.write_text("allowed in directory", encoding="utf-8")
+            spill = Path(service.temp) / "spill"
+            result = service.run_sql(
+                service.attach_sql(allow_with_external_access_disabled=True)
+                + f"SET allowed_paths=[{sql_string(allowed)}];\n"
+                + f"SET allowed_directories=[{sql_string(allowed_dir)}];\n"
+                + f"SET temp_directory={sql_string(spill)};\n"
+                + "SET threads=1;\nSET memory_limit='8MB';\n"
+                + "SET enable_external_access=false;\nSET lock_configuration=true;\n"
+                + service.query_sql()
+                + f"SELECT content FROM read_text({sql_string(allowed)});\n"
+                + f"SELECT content FROM read_text({sql_string(in_directory)});\n"
+                + "CREATE TEMP TABLE spill_data AS SELECT i FROM range(10000000) AS t(i);\n"
+                + "SELECT count(*) > 0 AS spilled FROM duckdb_temporary_files();"
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for expected in (
+                '"answer":42',
+                '"content":"allowed"',
+                '"content":"allowed in directory"',
+                '"spilled":true',
+            ):
+                self.assertIn(expected, result.stdout)
+
+    def test_credential_and_sql_reads_outside_allowlists_remain_blocked(self):
+        with LocalBigQuery() as service:
+            blocked = Path(service.temp) / "blocked.json"
+            blocked.write_text("{}", encoding="utf-8")
+            for sql in (
+                f"SELECT content FROM read_text({sql_string(blocked)});",
+                f"CREATE TEMPORARY SECRET blocked_key (TYPE bigquery, SERVICE_ACCOUNT_PATH {sql_string(blocked)});",
+            ):
+                with self.subTest(sql=sql):
+                    result = service.run_sql(
+                        service.attach_sql(allow_with_external_access_disabled=True)
+                        + "SET enable_external_access=false;\nSET lock_configuration=true;\n"
+                        + sql
+                    )
+                    self.assert_denied(result, service)
+                    self.assertIn("file system operations are disabled by configuration", result.stderr)
 
     def test_local_utilities_remain_usable(self):
         with LocalBigQuery() as service:

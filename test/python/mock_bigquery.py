@@ -323,13 +323,17 @@ class LocalBigQuery(LocalService):
             )
         return f"CREATE TEMPORARY SECRET guard_secret (TYPE bigquery, SCOPE 'bq://{PROJECT}', {credentials});"
 
-    def attach_sql(self, read_only=False):
+    def attach_sql(self, read_only=False, allow_with_external_access_disabled=False):
         dsn = (
             f"project={PROJECT} dataset={DATASET} api_endpoint={self.endpoint} "
             f"grpc_endpoint=127.0.0.1:{self.grpc_port}"
         )
-        mode = ", READ_ONLY" if read_only else ""
-        return f"ATTACH '{dsn}' AS guarded (TYPE bigquery, SECRET guard_secret{mode});"
+        options = ["TYPE bigquery", "SECRET guard_secret"]
+        if read_only:
+            options.append("READ_ONLY")
+        if allow_with_external_access_disabled:
+            options.append("ALLOW_WITH_EXTERNAL_ACCESS_DISABLED true")
+        return f"ATTACH '{dsn}' AS guarded ({', '.join(options)});"
 
     def query_sql(self, query="SELECT 42 AS answer", rest=True, attached=True, extra=""):
         target = "guarded" if attached else PROJECT
