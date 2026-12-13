@@ -254,3 +254,26 @@ Prefer storage `ATTACH` for catalog lookup, configuration reuse, transactions,
 DDL, and writes. Use the helper only when compatibility with its local-view
 workflow is required; its complete contract is documented in the
 [`bigquery_attach` reference](../function-reference/bigquery-attach.md).
+
+## Use BigQuery with External Access Disabled
+
+Load the extension, create the `host_bq` secret, and configure DuckDB's
+`allowed_directories` or `allowed_paths` before locking down the instance.
+
+```sql
+ATTACH 'my-gcp-project' AS bq (
+    TYPE bigquery,
+    READ_ONLY,
+    SECRET host_bq,
+    ALLOW_WITH_EXTERNAL_ACCESS_DISABLED true
+);
+
+SET enable_external_access = false;
+SET lock_configuration = true;
+
+SELECT * FROM bigquery_query('bq', 'SELECT 1 AS answer');
+```
+
+The option defaults to `false` and applies only to this attachment. DuckDB still
+enforces the file allowlists. The secret can use an access token, a service
+account key, or an authorized user refresh token.

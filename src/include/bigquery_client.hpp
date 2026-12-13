@@ -23,6 +23,7 @@
 #include "google/cloud/bigquery/storage/v1/stream.pb.h"
 
 #include "google/cloud/bigquerycontrol/v2/job_client.h"
+#include "google/cloud/credentials.h"
 
 
 namespace duckdb {
@@ -193,6 +194,7 @@ public:
     shared_ptr<BigqueryProtoWriter> CreateProtoWriter(BigqueryTableEntry *entry);
 
     void ValidateAuthentication();
+    static void AuthorizeAttachment(ClientContext &context, BigqueryConfig &config);
 
     string GetProjectID() const {
         return config.project_id;
@@ -202,6 +204,7 @@ private:
     string GenerateJobId(const string &prefix = "");
 
     void CheckExternalAccess() const;
+    std::shared_ptr<google::cloud::Credentials> GetCredentials(bool require_valid_secret = false);
     google::cloud::bigquery::v2::TableSchema GetReadOnlyQuerySchema(const string &query,
                                                                     const vector<Value> &query_parameters,
                                                                     const std::optional<int> &timeout_ms);

@@ -25,6 +25,7 @@ public:
     }
 
     void Initialize(bool load_builtin) override;
+    void OnDetach(ClientContext &context) override;
 
     optional_ptr<CatalogEntry> CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) override;
 

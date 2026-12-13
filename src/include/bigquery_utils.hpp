@@ -22,6 +22,7 @@ namespace duckdb {
 namespace bigquery {
 
 struct BigqueryUtils;
+struct BigqueryAttachmentAuthorization;
 
 struct BigqueryConfig {
 public:
@@ -102,6 +103,7 @@ public:
     }
 
     static BigqueryConfig FromDSN(const std::string &connection_string);
+    void RevokeAttachmentAuthorization();
 
 public:
     string project_id;
@@ -111,6 +113,8 @@ public:
     string grpc_endpoint;
     //! When set, credentials come from this named secret instead of a scope match on the project
     string secret_name;
+    //! Set during an opted-in ATTACH, with credentials resolved before the host locks configuration.
+    shared_ptr<const BigqueryAttachmentAuthorization> attachment_authorization;
 };
 
 struct BigqueryDatasetRef {

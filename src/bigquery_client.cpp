@@ -52,6 +52,7 @@
 #include <curl/curl.h>
 #include "grpcpp/grpcpp.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -61,6 +62,13 @@
 
 namespace duckdb {
 namespace bigquery {
+
+struct BigqueryAttachmentAuthorization {
+    std::shared_ptr<google::cloud::Credentials> credentials;
+    google::cloud::Options curl_options;
+    mutable std::atomic<bool> revoked{false};
+};
+
 namespace {
 
 static void ApplyCurlTransportOptions(google::cloud::Options &options) {
@@ -416,44 +424,82 @@ BigqueryClient::BigqueryClient(ClientContext &context, const BigqueryConfig &con
 }
 
 void BigqueryClient::CheckExternalAccess() const {
+    if (config.attachment_authorization) {
+        if (config.attachment_authorization->revoked.load()) {
+            throw PermissionException("The authorized BigQuery catalog has been detached");
+        }
+        return;
+    }
     if (!Settings::Get<EnableExternalAccessSetting>(*context)) {
         throw PermissionException("BigQuery external access is disabled through configuration");
     }
 }
 
+void BigqueryClient::AuthorizeAttachment(ClientContext &context, BigqueryConfig &config) {
+    if (config.secret_name.empty()) {
+        throw BinderException("ALLOW_WITH_EXTERNAL_ACCESS_DISABLED requires an explicit BigQuery SECRET");
+    }
+    auto match = LookupBigquerySecret(context, config.project_id, config.secret_name);
+    auto &secret = match.GetSecret().Cast<BigquerySecret>();
+    if (!secret.GetExternalAccountCredsPath().empty() || !secret.GetExternalAccountCredsJson().empty()) {
+        throw BinderException("ALLOW_WITH_EXTERNAL_ACCESS_DISABLED does not support external account credentials");
+    }
+    auto authorization = make_shared_ptr<BigqueryAttachmentAuthorization>();
+    authorization->credentials = CreateGCPCredentialsFromSecret(context, secret, BigqueryAuthOptions());
+    if (!authorization->credentials) {
+        throw InvalidInputException("Could not create credentials from the BigQuery attachment's SECRET");
+    }
+    ApplyCurlTransportOptions(authorization->curl_options);
+    config.attachment_authorization = std::move(authorization);
+}
+
+void BigqueryConfig::RevokeAttachmentAuthorization() {
+    if (attachment_authorization) {
+        attachment_authorization->revoked.store(true);
+    }
+}
+
+std::shared_ptr<google::cloud::Credentials> BigqueryClient::GetCredentials(bool require_valid_secret) {
+    if (config.attachment_authorization) {
+        return config.attachment_authorization->credentials;
+    }
+
+    auto auth_options = BigqueryAuthOptions();
+    auto secret_match = LookupBigquerySecret(*context, config.project_id, config.secret_name);
+    if (secret_match.HasMatch()) {
+        auto &bq_secret = dynamic_cast<const BigquerySecret &>(secret_match.GetSecret());
+        auto credentials = CreateGCPCredentialsFromSecret(*context, bq_secret, auth_options);
+        if (credentials) {
+            return credentials;
+        }
+        if (require_valid_secret) {
+            throw InvalidInputException(BigqueryAuthenticationFailureMessage(
+                "A matching DuckDB BigQuery secret was found, but credentials could not be created from it."));
+        }
+    }
+    return google::cloud::MakeGoogleDefaultCredentials(auth_options);
+}
+
 google::cloud::Options BigqueryClient::OptionsAPI() {
     CheckExternalAccess();
     auto options = google::cloud::Options{};
-    auto auth_options = BigqueryAuthOptions();
+    if (config.attachment_authorization) {
+        options = config.attachment_authorization->curl_options;
+    } else {
+        ApplyCurlTransportOptions(options);
+    }
     if (!config.api_endpoint.empty()) {
         options.set<google::cloud::EndpointOption>(config.api_endpoint);
     }
 
-    bool credentials_set = false;
-    auto secret_match = LookupBigquerySecret(*context, config.project_id, config.secret_name);
-    if (secret_match.HasMatch()) {
-        auto &bq_secret = dynamic_cast<const BigquerySecret &>(secret_match.GetSecret());
-        auto credentials = CreateGCPCredentialsFromSecret(bq_secret, auth_options);
-        if (credentials) {
-            options.set<google::cloud::UnifiedCredentialsOption>(credentials);
-            credentials_set = true;
-        }
-    }
-
-    ApplyCurlTransportOptions(options);
-
     // Set default credentials if no secret credentials were set
-    if (!credentials_set) {
-        options.set<google::cloud::UnifiedCredentialsOption>(google::cloud::MakeGoogleDefaultCredentials(auth_options));
-    }
-
+    options.set<google::cloud::UnifiedCredentialsOption>(GetCredentials());
     return options;
 }
 
 google::cloud::Options BigqueryClient::OptionsGRPC() {
     CheckExternalAccess();
     auto options = google::cloud::Options{};
-    auto auth_options = BigqueryAuthOptions();
     if (!config.grpc_endpoint.empty()) {
         options.set<google::cloud::EndpointOption>(config.grpc_endpoint);
         if (config.IsDevEnv()) {
@@ -461,22 +507,8 @@ google::cloud::Options BigqueryClient::OptionsGRPC() {
         }
     }
 
-    bool credentials_set = false;
-    auto secret_match = LookupBigquerySecret(*context, config.project_id, config.secret_name);
-    if (secret_match.HasMatch()) {
-        auto &bq_secret = dynamic_cast<const BigquerySecret &>(secret_match.GetSecret());
-        auto credentials = CreateGCPCredentialsFromSecret(bq_secret, auth_options);
-        if (credentials) {
-            options.set<google::cloud::UnifiedCredentialsOption>(credentials);
-            credentials_set = true;
-        }
-    }
-
     // Set default credentials if no secret credentials were set
-    if (!credentials_set) {
-        options.set<google::cloud::UnifiedCredentialsOption>(google::cloud::MakeGoogleDefaultCredentials(auth_options));
-    }
-
+    options.set<google::cloud::UnifiedCredentialsOption>(GetCredentials());
     return options;
 }
 
@@ -2203,21 +2235,7 @@ void BigqueryClient::CheckAuthentication() {
     }
 
     for (idx_t attempt = 0; attempt < 2; attempt++) {
-        auto auth_options = BigqueryAuthOptions();
-        std::shared_ptr<google::cloud::Credentials> credentials;
-
-        auto secret_match = LookupBigquerySecret(*context, config.project_id, config.secret_name);
-        if (secret_match.HasMatch()) {
-            auto &bq_secret = dynamic_cast<const BigquerySecret &>(secret_match.GetSecret());
-            credentials = CreateGCPCredentialsFromSecret(bq_secret, auth_options);
-            if (!credentials) {
-                throw InvalidInputException(BigqueryAuthenticationFailureMessage(
-                    "A matching DuckDB BigQuery secret was found, but credentials could not be created from it."));
-            }
-        } else {
-            credentials = google::cloud::MakeGoogleDefaultCredentials(auth_options);
-        }
-
+        auto credentials = GetCredentials(true);
         auto oauth2_credentials = google::cloud::rest_internal::MapCredentials(*credentials);
         auto access_token = oauth2_credentials->GetToken(std::chrono::system_clock::now());
         if (access_token) {
@@ -2300,7 +2318,8 @@ void BigqueryClient::ThrowOnErrorStatus(const google::cloud::Status &status) {
 }
 
 bool BigqueryClient::CheckSSLError(const google::cloud::Status &status) {
-    if (status.message().find("Problem with the SSL CA cert") != std::string::npos) {
+    if (!config.attachment_authorization &&
+        status.message().find("Problem with the SSL CA cert") != std::string::npos) {
         if (!uses_custom_ca_bundle_path && BigquerySettings::CurlCaBundlePath().empty()) {
             uses_custom_ca_bundle_path = true;
             BigquerySettings::TryDetectCurlCaBundlePath();

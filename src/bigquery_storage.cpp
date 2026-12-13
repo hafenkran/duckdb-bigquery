@@ -29,6 +29,19 @@ static unique_ptr<Catalog> BigqueryAttach(optional_ptr<StorageExtensionInfo> sto
         throw PermissionException("Attaching BigQuery databases is disabled through configuration");
     }
 
+    auto allow_option = attach_options.options.find("allow_with_external_access_disabled");
+    bool allow_with_external_access_disabled = false;
+    if (allow_option != attach_options.options.end()) {
+        if (allow_option->second.IsNull()) {
+            throw BinderException("ALLOW_WITH_EXTERNAL_ACCESS_DISABLED requires a Boolean value");
+        }
+        allow_with_external_access_disabled =
+            BooleanValue::Get(allow_option->second.DefaultCastAs(LogicalType::BOOLEAN));
+    }
+    if (allow_with_external_access_disabled && Settings::Get<LockConfigurationSetting>(context)) {
+        throw PermissionException("ALLOW_WITH_EXTERNAL_ACCESS_DISABLED must be set before lock_configuration");
+    }
+
     BigqueryOptions options;
     options.access_mode = attach_options.access_mode;
     auto catalog = duckdb::make_uniq<BigqueryCatalog>(db, info.path, options);
@@ -39,6 +52,9 @@ static unique_ptr<Catalog> BigqueryAttach(optional_ptr<StorageExtensionInfo> sto
             throw BinderException("The SECRET option of ATTACH ... (TYPE bigquery) must not be empty");
         }
         catalog->config.SetSecretName(secret_name);
+    }
+    if (allow_with_external_access_disabled) {
+        BigqueryClient::AuthorizeAttachment(context, catalog->config);
     }
     BigqueryClient client(context, catalog->config);
     client.ValidateAuthentication();

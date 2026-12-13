@@ -38,6 +38,10 @@ void BigqueryCatalog::Initialize(bool load_builtin) {
     // }
 }
 
+void BigqueryCatalog::OnDetach(ClientContext &context) {
+    config.RevokeAttachmentAuthorization();
+}
+
 void BigqueryCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
     if (!config.dataset_id.empty()) {
         lock_guard<mutex> lock(default_dataset_lock);

@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Added `ALLOW_WITH_EXTERNAL_ACCESS_DISABLED` to let a host approve a specific
+  BigQuery attachment before disabling external access and locking DuckDB's
+  configuration.
+
 ### Changed
 
 - Updated the extension toolchain to DuckDB v2.0.1 and refreshed the matching
