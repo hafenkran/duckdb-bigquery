@@ -9,6 +9,7 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension_helper.hpp"
 #include "duckdb/main/query_profiler.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -697,6 +698,9 @@ static unique_ptr<FunctionData> BigQueryLoadBind(ClientContext &context,
 static unique_ptr<GlobalTableFunctionState> BigQueryLoadInitGlobal(ClientContext &context,
                                                                    TableFunctionInitInput &input) {
     const auto &data = input.bind_data->Cast<BigQueryLoadBindData>();
+    if (data.source_table.has_value() && !Settings::Get<EnableExternalAccessSetting>(context)) {
+        throw PermissionException("BigQuery loads from staged DuckDB tables require external access");
+    }
     auto state = make_uniq<BigQueryLoadGlobalState>();
     if (data.source_table.has_value()) {
         state->staged_file = MaterializeSourceTableToParquet(context, *data.source_table);

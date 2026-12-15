@@ -22,6 +22,8 @@ namespace duckdb {
 namespace bigquery {
 
 struct BigqueryUtils;
+struct BigqueryAttachment;
+class BigqueryClient;
 
 struct BigqueryConfig {
 public:
@@ -102,6 +104,7 @@ public:
     }
 
     static BigqueryConfig FromDSN(const std::string &connection_string);
+    void RevokeAttachment();
 
 public:
     string project_id;
@@ -111,6 +114,10 @@ public:
     string grpc_endpoint;
     //! When set, credentials come from this named secret instead of a scope match on the project
     string secret_name;
+
+private:
+    friend class BigqueryClient;
+    shared_ptr<const BigqueryAttachment> attachment;
 };
 
 struct BigqueryDatasetRef {

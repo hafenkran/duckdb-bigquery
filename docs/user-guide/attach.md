@@ -200,6 +200,36 @@ transaction context. Conflicting function-level billing options are rejected.
 For the available read paths and their differences, see
 [Reading and Queries](reading-and-queries.md).
 
+## Attach Before Disabling External Access
+
+An embedding application can attach BigQuery while external access is enabled,
+then restrict local file access before accepting user SQL. The attachment keeps
+using the credentials selected at `ATTACH`. Attach with `READ_ONLY` when the
+application only needs to read and inspect jobs.
+
+```sql
+-- Run after loading bigquery and creating the host_bq secret.
+SET allowed_directories = ['/srv/data/'];
+ATTACH 'my-gcp-project.my_dataset' AS bq (TYPE bigquery, SECRET host_bq, READ_ONLY);
+SET enable_external_access = false;
+SET lock_configuration = true;
+
+SELECT * FROM bigquery_query('bq', 'SELECT 1 AS answer');
+```
+
+Catalog reads and functions that accept an attached catalog can use `bq` after
+external access is disabled. `bigquery_execute` requires a writable attachment.
+New BigQuery attachments and direct project calls such as `bigquery_scan` require
+external access. `DETACH` removes the catalog and its access.
+
+The attachment needs an access token, OAuth refresh token, or service account
+secret resolved at `ATTACH`. A matching scoped secret also works. A service
+account key file is read during `ATTACH`. Application Default Credentials and
+external account credentials require external access. If the attachment uses a
+custom CA file, include its path in DuckDB's file allowlist. Loads from local
+files or staged DuckDB tables require external access, while loads from `gs://`
+URIs can run through a writable attachment.
+
 <a id="refresh-metadata-and-detach"></a>
 
 ## Refresh Metadata

@@ -1,5 +1,5 @@
 # name: test/sql/misc/bigquery_external_access.test
-# description: Block all cloud entry points after disabling external access, including prepared statements and cached clients
+# description: Keep existing BigQuery attachments accessible while blocking new attachments and direct calls
 # group: [misc]
 
 require bigquery
@@ -45,20 +45,82 @@ SELECT answer FROM bigquery_query('guarded', 'SELECT 42 AS answer -- external_ac
 statement ok
 SET enable_external_access=false;
 
-statement error
-SELECT * FROM bigquery_query('guarded', 'SELECT 42 AS answer', use_rest_api := true);
+query I
+SELECT answer FROM bigquery_query('guarded', 'SELECT 42 AS answer', use_rest_api := true);
 ----
-Permission Error
+42
 
 statement ok
 ROLLBACK;
 
+statement ok
+SET lock_configuration=true;
+
 foreach rest false true
 
-statement error
-SELECT * FROM bigquery_query('guarded', 'SELECT 42 AS answer', use_rest_api := {rest});
+query I
+SELECT answer FROM bigquery_query('guarded', 'SELECT 42 AS answer', use_rest_api := {rest});
 ----
-Permission Error
+42
+
+endloop
+
+query I
+EXECUTE guard_rest;
+----
+42
+
+query I
+EXECUTE guard_storage;
+----
+42
+
+query I
+SELECT answer FROM guarded.{BQ_TEST_DATASET}.target;
+----
+42
+
+query I
+SELECT count(*) FROM bigquery_query('guarded', 'SELECT 42 AS answer', dry_run := true);
+----
+1
+
+query I
+SELECT count(*) FROM bigquery_execute('guarded', 'SELECT 42 AS answer');
+----
+1
+
+query I
+SELECT count(*) FROM bigquery_execute('guarded', 'SELECT 42 AS answer', destination_table := '{BQ_TEST_DATASET}.target');
+----
+1
+
+query I
+SELECT count(*) FROM bigquery_jobs('guarded');
+----
+0
+
+query I
+SELECT count(*) FROM bigquery_jobs('guarded', jobId := 'mock_query');
+----
+1
+
+query I
+SELECT count(*) FROM bigquery_load('guarded', '{BQ_TEST_DATASET}.target', source_uris := ['gs://synthetic-bucket/input.parquet']);
+----
+1
+
+query I
+SELECT count(*) FROM bigquery_extract('guarded', source_table := '{BQ_TEST_DATASET}.target', destination_uris := ['gs://synthetic-bucket/output.parquet'], format := 'PARQUET');
+----
+1
+
+query I
+SELECT answer FROM bigquery_query('guarded', 'SELECT 42 AS answer -- external_access_allowed', use_rest_api := true);
+----
+42
+
+foreach rest false true
 
 statement error
 SELECT * FROM bigquery_query('{BQ_TEST_PROJECT}', 'SELECT 42 AS answer', api_endpoint := '{BQ_GUARD_MOCK_API_ENDPOINT}', grpc_endpoint := '{BQ_GUARD_MOCK_GRPC_ENDPOINT}', use_rest_api := {rest});
@@ -68,22 +130,7 @@ Permission Error
 endloop
 
 statement error
-EXECUTE guard_rest;
-----
-Permission Error
-
-statement error
-EXECUTE guard_storage;
-----
-Permission Error
-
-statement error
 EXECUTE guard_scan;
-----
-Permission Error
-
-statement error
-SELECT * FROM bigquery_query('guarded', 'SELECT 42 AS answer', dry_run := true);
 ----
 Permission Error
 
@@ -93,47 +140,12 @@ SELECT * FROM bigquery_scan('{BQ_TEST_PROJECT}.{BQ_TEST_DATASET}.target', api_en
 Permission Error
 
 statement error
-SELECT * FROM guarded.{BQ_TEST_DATASET}.target;
-----
-Permission Error
-
-statement error
-SELECT * FROM bigquery_execute('guarded', 'SELECT 42 AS answer');
-----
-Permission Error
-
-statement error
-SELECT * FROM bigquery_execute('guarded', 'SELECT 42 AS answer', destination_table := '{BQ_TEST_DATASET}.target');
-----
-Permission Error
-
-statement error
 SELECT * FROM bigquery_execute('{BQ_TEST_PROJECT}', 'SELECT 42 AS answer', api_endpoint := '{BQ_GUARD_MOCK_API_ENDPOINT}');
 ----
 Permission Error
 
 statement error
-SELECT * FROM bigquery_jobs('guarded');
-----
-Permission Error
-
-statement error
-SELECT * FROM bigquery_jobs('guarded', jobId := 'mock_query');
-----
-Permission Error
-
-statement error
 SELECT * FROM bigquery_jobs('{BQ_TEST_PROJECT}', api_endpoint := '{BQ_GUARD_MOCK_API_ENDPOINT}');
-----
-Permission Error
-
-statement error
-SELECT * FROM bigquery_load('guarded', '{BQ_TEST_DATASET}.target', source_uris := ['gs://synthetic-bucket/input.parquet']);
-----
-Permission Error
-
-statement error
-SELECT * FROM bigquery_extract('guarded', source_table := '{BQ_TEST_DATASET}.target', destination_uris := ['gs://synthetic-bucket/output.parquet'], format := 'PARQUET');
 ----
 Permission Error
 

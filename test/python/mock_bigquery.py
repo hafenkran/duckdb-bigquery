@@ -240,6 +240,14 @@ class LocalBigQuery(LocalService):
                 dataset_ref = {"projectId": PROJECT, "datasetId": DATASET}
                 if "/jobs/" in path:
                     payload = owner.job()
+                elif "/queries/" in path:
+                    payload = {
+                        "jobComplete": True,
+                        "jobReference": owner.job_reference,
+                        "schema": SCHEMA,
+                        "totalRows": "1",
+                        "totalBytesProcessed": "0",
+                    }
                 elif path.endswith("/jobs"):
                     payload = {"jobs": []}
                 elif path.endswith("/tables/target"):
