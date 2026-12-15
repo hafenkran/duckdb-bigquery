@@ -424,7 +424,7 @@ BigqueryClient::BigqueryClient(ClientContext &context, const BigqueryConfig &con
     }
 }
 
-const BigqueryAttachment *BigqueryClient::GetRestrictedAttachment() const {
+const BigqueryAttachment *BigqueryClient::GetRestrictedAttachment() {
     auto attachment = config.attachment.get();
     if (attachment && attachment->revoked.load()) {
         throw PermissionException("The BigQuery catalog has been detached");

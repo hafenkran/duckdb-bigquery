@@ -3,6 +3,7 @@
 #include <chrono>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -23,6 +24,7 @@
 #include "google/cloud/bigquery/storage/v1/stream.pb.h"
 
 #include "google/cloud/bigquerycontrol/v2/job_client.h"
+#include "google/cloud/credentials.h"
 
 
 namespace duckdb {
@@ -202,7 +204,7 @@ private:
     string GenerateJobId(const string &prefix = "");
 
     //! Check external access and return the validated attachment used during lockdown.
-    const BigqueryAttachment *GetRestrictedAttachment() const;
+    const BigqueryAttachment *GetRestrictedAttachment();
     std::shared_ptr<google::cloud::Credentials> ResolveCredentials(const google::cloud::Options &options,
                                                                    bool require_valid_secret,
                                                                    bool *supports_lockdown = nullptr);
