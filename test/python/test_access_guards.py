@@ -214,6 +214,10 @@ class ExternalAccessTests(unittest.TestCase):
                 f"SELECT * FROM bigquery_scan('{PROJECT}.{DATASET}.target', "
                 f"api_endpoint := '{s.endpoint}', grpc_endpoint := '127.0.0.1:{s.grpc_port}');"
             ),
+            "scan_with_project": lambda s: (
+                f"SELECT * FROM bigquery_scan('{PROJECT}', '{DATASET}.target', "
+                f"api_endpoint := '{s.endpoint}', grpc_endpoint := '127.0.0.1:{s.grpc_port}');"
+            ),
             "execute": lambda s: (
                 f"SELECT * FROM bigquery_execute('{PROJECT}', 'SELECT 42 AS answer', api_endpoint := '{s.endpoint}');"
             ),
@@ -287,6 +291,124 @@ class ExternalAccessTests(unittest.TestCase):
             self.assertEqual(service.grpc_requests, [])
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn("Permission Error", result.stderr)
+
+    def test_attachment_scan_reads_anonymous_child_result_under_lock(self):
+        dataset = "_anonymous_results"
+        table = "anon_result"
+        destination = {"projectId": PROJECT, "datasetId": dataset, "tableId": table}
+        script = "SET @@query_label = 'guard:test'; SELECT 42 AS answer"
+        with LocalBigQuery(anonymous_result=destination) as service:
+            result = service.run_sql(
+                "LOAD json;\nSET bq_enable_aggregate_pushdown=true;\n"
+                + service.attach_sql()
+                + "SET enable_external_access=false;\nSET lock_configuration=true;\n"
+                + f"SET VARIABLE parent_job = (SELECT job_id FROM bigquery_execute('guarded', {sql_string(script)}));\n"
+                + "SET VARIABLE result_table = (SELECT concat_ws('.', "
+                "json_extract_string(configuration, '$.query.destinationTable.projectId'), "
+                "json_extract_string(configuration, '$.query.destinationTable.datasetId'), "
+                "json_extract_string(configuration, '$.query.destinationTable.tableId')) "
+                "FROM bigquery_jobs('guarded', parentJobId := getvariable('parent_job')));\n"
+                + "SELECT answer FROM bigquery_scan('guarded', getvariable('result_table'), filter := 'answer > 0');\n"
+                + "SELECT sum(answer)::BIGINT AS answer "
+                "FROM bigquery_scan('guarded', getvariable('result_table'));"
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.count('"answer":42'), 2, result.stdout)
+            executions = service.execution_requests()
+            self.assertEqual([payload["query"] for _, _, payload in executions], [script], service.requests)
+            get_paths = [path for method, path, _ in service.requests if method == "GET"]
+            metadata_suffix = f"/projects/{PROJECT}/datasets/{dataset}/tables/{table}"
+            self.assertEqual(len(get_paths), 3, get_paths)
+            self.assertTrue(get_paths[0].endswith(f"/projects/{PROJECT}/jobs"), get_paths)
+            self.assertTrue(all(path.endswith(metadata_suffix) for path in get_paths[1:]), get_paths)
+            self.assertEqual(
+                [method for method, _ in service.grpc_requests],
+                ["CreateReadSession", "ReadRows", "CreateReadSession", "ReadRows"],
+            )
+            for name, request in service.grpc_requests:
+                if name == "CreateReadSession":
+                    self.assertEqual(request.read_session.table, metadata_suffix.lstrip("/"))
+                    self.assertEqual(request.parent, f"projects/{PROJECT}")
+            self.assertEqual(service.grpc_requests[0][1].read_session.read_options.row_restriction, "answer > 0")
+
+    def test_attachment_scan_uses_read_only_attachment_and_its_billing_project(self):
+        with LocalBigQuery(reject_auth=True) as service:
+            replacement = service.secret_sql(oauth=True).replace("CREATE TEMPORARY", "CREATE OR REPLACE TEMPORARY")
+            result = service.run_sql(
+                service.attach_sql(read_only=True, billing_project="billing")
+                + "SET enable_external_access=false;\nSET lock_configuration=true;\n"
+                + replacement
+                + f"SELECT answer FROM bigquery_scan('guarded', '{DATASET}.target');"
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('"answer":42', result.stdout)
+            self.assertEqual([method for method, _ in service.grpc_requests], ["CreateReadSession", "ReadRows"])
+            self.assertEqual(service.grpc_requests[0][1].parent, "projects/billing")
+            self.assertFalse(any(path == "/token" for _, path, _ in service.requests), service.requests)
+
+    def test_direct_scan_does_not_resolve_matching_catalog_name(self):
+        with LocalBigQuery() as service:
+            result = service.run_sql(
+                f"ATTACH ':memory:' AS \"{PROJECT}\";\n"
+                f"SELECT answer FROM bigquery_scan('{PROJECT}.{DATASET}.target', "
+                f"api_endpoint := '{service.endpoint}', grpc_endpoint := '127.0.0.1:{service.grpc_port}');"
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('"answer":42', result.stdout)
+
+    def test_direct_scan_accepts_project_as_first_argument(self):
+        with LocalBigQuery() as service:
+            options = f"api_endpoint := '{service.endpoint}', grpc_endpoint := '127.0.0.1:{service.grpc_port}'"
+            result = service.run_sql(
+                f"SELECT answer FROM bigquery_scan('{PROJECT}', '{DATASET}.target', {options});\n"
+                f"SELECT answer FROM bigquery_scan('{PROJECT}', '{PROJECT}.{DATASET}.target', {options});"
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.count('"answer":42'), 2, result.stdout)
+            metadata_suffix = f"/projects/{PROJECT}/datasets/{DATASET}/tables/target"
+            self.assertEqual(len(service.requests), 2, service.requests)
+            for method, path, _ in service.requests:
+                self.assertEqual(method, "GET")
+                self.assertTrue(path.endswith(metadata_suffix), path)
+
+    def test_attachment_scan_rejects_invalid_alias_and_overrides_before_requests(self):
+        table = f"'{PROJECT}.{DATASET}.target'"
+        calls = (
+            f"'missing', {table}",
+            f"'native', {table}",
+            f"NULL, {table}",
+            f"'', {table}",
+            f"'guarded', 'other-project.{DATASET}.target'",
+            f"{table}, attachment := 'guarded'",
+            f"'guarded', {table}, api_endpoint := 'http://127.0.0.1:1'",
+            f"'guarded', {table}, grpc_endpoint := '127.0.0.1:1'",
+            f"'guarded', {table}, billing_project := 'other-project'",
+        )
+        for arguments in calls:
+            with self.subTest(arguments=arguments), LocalBigQuery() as service:
+                result = service.run_sql(
+                    service.attach_sql()
+                    + "ATTACH ':memory:' AS native;\n"
+                    + "SET enable_external_access=false;\nSET lock_configuration=true;\n"
+                    + f"SELECT * FROM bigquery_scan({arguments});"
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("Binder Error", result.stderr)
+                self.assertEqual(service.requests, [], result.stderr)
+                self.assertEqual(service.grpc_requests, [], result.stderr)
+
+    def test_detaching_revokes_authorization_for_prepared_scans(self):
+        with LocalBigQuery() as service:
+            result = service.run_sql(
+                service.attach_sql() + "PREPARE guarded_scan AS "
+                f"SELECT * FROM bigquery_scan('guarded', '{PROJECT}.{DATASET}.target');\n"
+                + "SET enable_external_access=false;\nSET lock_configuration=true;\n"
+                + "DETACH guarded;\nEXECUTE guarded_scan;"
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(len(service.requests), 1, service.requests)
+            self.assertEqual(service.requests[0][0], "GET")
+            self.assertEqual(service.grpc_requests, [])
 
     def test_enabled_access_still_authenticates_and_reads(self):
         with LocalBigQuery() as service:

@@ -16,6 +16,7 @@ SELECT function_name, function_type,
            WHEN 'bigquery_execute' THEN 2
            WHEN 'bigquery_load' THEN 2
            WHEN 'bigquery_query' THEN 2
+           WHEN 'bigquery_scan' THEN CASE WHEN parameters[1] = 'project_or_catalog' THEN 2 ELSE 1 END
            ELSE 1 END],
        varargs, categories
 FROM bigquery_function_metadata;
@@ -28,6 +29,7 @@ bigquery_jobs	table	[project_or_catalog]	NULL	[bigquery, jobs]
 bigquery_load	table	[project_or_catalog, destination_table]	NULL	[bigquery, jobs]
 bigquery_normalize_geography	scalar	[geometry]	NULL	[bigquery, geometry]
 bigquery_query	table	[project_or_catalog, sql]	ANY	[bigquery, read]
+bigquery_scan	table	[project_or_catalog, table]	NULL	[bigquery, read]
 bigquery_scan	table	[table]	NULL	[bigquery, read]
 
 query I

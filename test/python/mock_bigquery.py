@@ -12,7 +12,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import grpc
 from google.cloud.bigquery_storage_v1 import types
@@ -174,10 +174,11 @@ class LocalService:
 
 
 class LocalBigQuery(LocalService):
-    def __init__(self, statement_type="SELECT", reject_auth=False, validation_error=False):
+    def __init__(self, statement_type="SELECT", reject_auth=False, validation_error=False, anonymous_result=None):
         self.statement_type = statement_type
         self.reject_auth = reject_auth
         self.validation_error = validation_error
+        self.anonymous_result = anonymous_result
         self.requests = []
         self.uploads = []
         self.grpc_requests = []
@@ -234,7 +235,8 @@ class LocalBigQuery(LocalService):
                     self.respond({"error": {"code": 404, "message": "Unexpected mock request"}}, 404)
 
             def do_GET(self):
-                path = urlparse(self.path).path
+                request_url = urlparse(self.path)
+                path = request_url.path
                 owner.requests.append(("GET", path, None))
                 table_ref = {"projectId": PROJECT, "datasetId": DATASET, "tableId": "target"}
                 dataset_ref = {"projectId": PROJECT, "datasetId": DATASET}
@@ -250,6 +252,16 @@ class LocalBigQuery(LocalService):
                     }
                 elif path.endswith("/jobs"):
                     payload = {"jobs": []}
+                    parent_ids = parse_qs(request_url.query).get("parent_job_id", [])
+                    if owner.anonymous_result and parent_ids == [owner.job_reference["jobId"]]:
+                        child_job = owner.job()
+                        child_job["jobReference"]["jobId"] = "mock_child"
+                        child_job["configuration"]["query"]["destinationTable"] = owner.anonymous_result
+                        payload["jobs"].append(child_job)
+                elif owner.anonymous_result and path.endswith(
+                    "/projects/{projectId}/datasets/{datasetId}/tables/{tableId}".format(**owner.anonymous_result)
+                ):
+                    payload = {"tableReference": owner.anonymous_result, "schema": SCHEMA}
                 elif path.endswith("/tables/target"):
                     payload = {"tableReference": table_ref, "schema": SCHEMA}
                 elif path.endswith("/tables"):
@@ -331,13 +343,17 @@ class LocalBigQuery(LocalService):
             )
         return f"CREATE TEMPORARY SECRET guard_secret (TYPE bigquery, SCOPE 'bq://{PROJECT}', {credentials});"
 
-    def attach_sql(self, read_only=False):
+    def attach_sql(self, read_only=False, billing_project=None):
         dsn = (
             f"project={PROJECT} dataset={DATASET} api_endpoint={self.endpoint} "
             f"grpc_endpoint=127.0.0.1:{self.grpc_port}"
         )
-        mode = ", READ_ONLY" if read_only else ""
-        return f"ATTACH '{dsn}' AS guarded (TYPE bigquery, SECRET guard_secret{mode});"
+        if billing_project:
+            dsn += f" billing_project={billing_project}"
+        options = ["TYPE bigquery", "SECRET guard_secret"]
+        if read_only:
+            options.append("READ_ONLY")
+        return f"ATTACH '{dsn}' AS guarded ({', '.join(options)});"
 
     def query_sql(self, query="SELECT 42 AS answer", rest=True, attached=True, extra=""):
         target = "guarded" if attached else PROJECT
