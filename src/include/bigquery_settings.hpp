@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/settings.hpp"
 
@@ -109,7 +110,12 @@ public:
         if (path.empty()) {
             throw InvalidInputException("Failed to detect Curl CA bundle path");
         }
-        if (!std::ifstream(path).good()) {
+        if (FileSystem::IsRemoteFile(path)) {
+            throw InvalidInputException("Curl CA bundle path must be a local file");
+        }
+        auto &fs = FileSystem::GetFileSystem(context);
+        auto file = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
+        if (!file || file->GetType() != FileType::FILE_TYPE_REGULAR) {
             throw InvalidInputException("Curl CA bundle path is not readable");
         }
         CurlCaBundlePath() = path;

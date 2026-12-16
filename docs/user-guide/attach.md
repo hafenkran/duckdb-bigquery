@@ -200,6 +200,31 @@ transaction context. Conflicting function-level billing options are rejected.
 For the available read paths and their differences, see
 [Reading and Queries](reading-and-queries.md).
 
+## Attach Before Disabling External Access
+
+If you attach a BigQuery project using a secret before setting
+`enable_external_access = false`, you can keep querying it through its alias
+with the same credentials. New attachments and queries that use a project ID
+directly require external access.
+
+```sql
+-- Load bigquery and create the host_bq secret before running this example.
+SET allowed_directories = ['/srv/data/'];
+
+ATTACH 'my-gcp-project.my_dataset' AS bq (
+    TYPE bigquery,
+    SECRET host_bq,
+    READ_ONLY
+);
+
+-- Run these only after ATTACH succeeds.
+SET enable_external_access = false;
+SET lock_configuration = true;
+
+SELECT *
+FROM bigquery_query('bq', 'SELECT 1 AS answer');
+```
+
 <a id="refresh-metadata-and-detach"></a>
 
 ## Refresh Metadata

@@ -1,5 +1,6 @@
 #include "bigquery_secrets.hpp"
 
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 
 #include "google/cloud/internal/oauth2_access_token_credentials.h"
@@ -7,11 +8,10 @@
 #include "google/cloud/internal/oauth2_external_account_credentials.h"
 #include "google/cloud/internal/oauth2_service_account_credentials.h"
 
-#include <filesystem>
-#include <fstream>
+#include <iostream>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
-#include <sys/stat.h>
 
 namespace oauth2 = google::cloud::oauth2_internal;
 
@@ -200,31 +200,36 @@ unique_ptr<const BaseSecret> BigquerySecret::Clone() const {
 // Helper Functions
 //===--------------------------------------------------------------------===//
 
-static string ReadJsonFile(const string &param, const string &file_path, const string &example_path) {
-    string error_msg = "The '" + param + "' parameter must be a valid file path (e.g., '" + example_path + "')";
-
-    if (!std::filesystem::exists(std::filesystem::path(file_path))) {
-        throw InvalidInputException(error_msg);
+static std::optional<string> TryReadJsonFile(ClientContext &context, const string &file_path) {
+    if (FileSystem::IsRemoteFile(file_path)) {
+        return std::nullopt;
     }
-
-    std::ifstream json_file(file_path);
-    if (!json_file.is_open()) {
-        throw InvalidInputException(error_msg);
+    auto &fs = FileSystem::GetFileSystem(context);
+    auto file = fs.OpenFile(file_path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
+    if (!file || file->GetType() != FileType::FILE_TYPE_REGULAR) {
+        return std::nullopt;
     }
-
-    std::string json_content((std::istreambuf_iterator<char>(json_file)), std::istreambuf_iterator<char>());
-    json_file.close();
-    return json_content;
+    string contents(file->GetFileSize(), '\0');
+    if (!contents.empty()) {
+        file->Read(&contents[0], contents.size(), 0);
+    }
+    return contents;
 }
 
-void ValidateCredentialInput(const string &param, const string &value) {
+void ValidateCredentialInput(ClientContext &context, const string &param, const string &value) {
     bool is_service_account = (param == kServiceAccountJson || param == kServiceAccountPath);
     bool is_path = (param == kServiceAccountPath || param == kExternalAccountPath);
 
     string json_content = value;
     if (is_path) {
-        string example_path = is_service_account ? "/path/to/key.json" : "/path/to/credentials.json";
-        json_content = ReadJsonFile(param, value, example_path);
+        auto contents = TryReadJsonFile(context, value);
+        if (!contents) {
+            auto example_path = is_service_account ? "/path/to/key.json" : "/path/to/credentials.json";
+            throw InvalidInputException("The '%s' parameter must be a valid file path (e.g., '%s')",
+                                        param,
+                                        example_path);
+        }
+        json_content = std::move(*contents);
     }
 
     if (is_service_account) {
@@ -253,7 +258,8 @@ void ValidateCredentialInput(const string &param, const string &value) {
     }
 }
 
-std::shared_ptr<google::cloud::Credentials> CreateGCPCredentialsFromSecret(const BigquerySecret &secret,
+std::shared_ptr<google::cloud::Credentials> CreateGCPCredentialsFromSecret(ClientContext &context,
+                                                                           const BigquerySecret &secret,
                                                                            google::cloud::Options auth_options) {
     auto access_token = secret.GetAccessToken();
     if (!access_token.empty()) {
@@ -262,14 +268,12 @@ std::shared_ptr<google::cloud::Credentials> CreateGCPCredentialsFromSecret(const
 
     auto service_account_path = secret.GetServiceAccountKeyPath();
     if (!service_account_path.empty()) {
-        std::ifstream json_file(service_account_path);
-        if (!json_file.is_open()) {
+        auto contents = TryReadJsonFile(context, service_account_path);
+        if (!contents) {
             std::cerr << "Failed to open service account key file: " << service_account_path << std::endl;
             return nullptr;
         }
-        std::string json_content((std::istreambuf_iterator<char>(json_file)), std::istreambuf_iterator<char>());
-        json_file.close();
-        return google::cloud::MakeServiceAccountCredentials(json_content, auth_options);
+        return google::cloud::MakeServiceAccountCredentials(*contents, auth_options);
     }
 
     auto service_account_json = secret.GetServiceAccountKeyJson();
@@ -279,14 +283,12 @@ std::shared_ptr<google::cloud::Credentials> CreateGCPCredentialsFromSecret(const
 
     auto external_account_path = secret.GetExternalAccountCredsPath();
     if (!external_account_path.empty()) {
-        std::ifstream json_file(external_account_path);
-        if (!json_file.is_open()) {
+        auto contents = TryReadJsonFile(context, external_account_path);
+        if (!contents) {
             std::cerr << "Failed to open external account credentials file: " << external_account_path << std::endl;
             return nullptr;
         }
-        std::string json_content((std::istreambuf_iterator<char>(json_file)), std::istreambuf_iterator<char>());
-        json_file.close();
-        return google::cloud::MakeExternalAccountCredentials(json_content, auth_options);
+        return google::cloud::MakeExternalAccountCredentials(*contents, auth_options);
     }
 
     auto external_account_json = secret.GetExternalAccountCredsJson();
@@ -399,22 +401,22 @@ unique_ptr<BaseSecret> CreateBigquerySecretFunction(ClientContext &context, Crea
     // Validate all credential parameters (only if not empty)
     auto service_account_json = bigquery_secret->GetServiceAccountKeyJson();
     if (!service_account_json.empty()) {
-        ValidateCredentialInput(kServiceAccountJson, service_account_json);
+        ValidateCredentialInput(context, kServiceAccountJson, service_account_json);
     }
 
     auto service_account_path = bigquery_secret->GetServiceAccountKeyPath();
     if (!service_account_path.empty()) {
-        ValidateCredentialInput(kServiceAccountPath, service_account_path);
+        ValidateCredentialInput(context, kServiceAccountPath, service_account_path);
     }
 
     auto external_account_json = bigquery_secret->GetExternalAccountCredsJson();
     if (!external_account_json.empty()) {
-        ValidateCredentialInput(kExternalAccountJson, external_account_json);
+        ValidateCredentialInput(context, kExternalAccountJson, external_account_json);
     }
 
     auto external_account_path = bigquery_secret->GetExternalAccountCredsPath();
     if (!external_account_path.empty()) {
-        ValidateCredentialInput(kExternalAccountPath, external_account_path);
+        ValidateCredentialInput(context, kExternalAccountPath, external_account_path);
     }
 
     return std::move(bigquery_secret);

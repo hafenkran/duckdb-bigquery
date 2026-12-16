@@ -14,7 +14,7 @@ class BigqueryCatalog : public Catalog {
 public:
     explicit BigqueryCatalog(AttachedDatabase &db_p, const BigqueryConfig &config, BigqueryOptions options_p);
     explicit BigqueryCatalog(AttachedDatabase &db_p, const string &connection_str, BigqueryOptions options_p);
-    ~BigqueryCatalog() override = default;
+    ~BigqueryCatalog() override;
 
     BigqueryConfig config;
     BigqueryOptions options;
@@ -25,6 +25,7 @@ public:
     }
 
     void Initialize(bool load_builtin) override;
+    void OnDetach(ClientContext &context) override;
 
     optional_ptr<CatalogEntry> CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) override;
 

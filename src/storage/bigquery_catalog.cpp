@@ -23,6 +23,10 @@ BigqueryCatalog::BigqueryCatalog(AttachedDatabase &db_p, const string &dsn, Bigq
     }
 }
 
+BigqueryCatalog::~BigqueryCatalog() {
+    config.RevokeAttachment();
+}
+
 void BigqueryCatalog::Initialize(bool load_builtin) {
     // // Set the default dataset/schema
     // if (!con_details.dataset_id.empty()) {
@@ -36,6 +40,10 @@ void BigqueryCatalog::Initialize(bool load_builtin) {
 
     //     default_dataset = make_uniq<BigquerySchemaEntry>(*this, info, dataset_ref);
     // }
+}
+
+void BigqueryCatalog::OnDetach(ClientContext &) {
+    config.RevokeAttachment();
 }
 
 void BigqueryCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {

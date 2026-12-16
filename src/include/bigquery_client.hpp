@@ -3,6 +3,7 @@
 #include <chrono>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -23,6 +24,7 @@
 #include "google/cloud/bigquery/storage/v1/stream.pb.h"
 
 #include "google/cloud/bigquerycontrol/v2/job_client.h"
+#include "google/cloud/credentials.h"
 
 
 namespace duckdb {
@@ -192,7 +194,7 @@ public:
 
     shared_ptr<BigqueryProtoWriter> CreateProtoWriter(BigqueryTableEntry *entry);
 
-    void ValidateAuthentication();
+    static void InitializeAttachment(ClientContext &context, BigqueryConfig &config);
 
     string GetProjectID() const {
         return config.project_id;
@@ -201,7 +203,11 @@ public:
 private:
     string GenerateJobId(const string &prefix = "");
 
-    void CheckExternalAccess() const;
+    //! Check external access and return the validated attachment used during lockdown.
+    const BigqueryAttachment *GetRestrictedAttachment();
+    std::shared_ptr<google::cloud::Credentials> ResolveCredentials(const google::cloud::Options &options,
+                                                                   bool require_valid_secret,
+                                                                   bool *supports_lockdown = nullptr);
     google::cloud::bigquery::v2::TableSchema GetReadOnlyQuerySchema(const string &query,
                                                                     const vector<Value> &query_parameters,
                                                                     const std::optional<int> &timeout_ms);
@@ -291,7 +297,7 @@ private:
                                   const google::protobuf::RepeatedPtrField<::google::protobuf::Struct> &rows,
                                   std::map<std::string, CreateTableInfo> &table_infos);
 
-    void CheckAuthentication();
+    void CheckAuthentication(BigqueryConfig *attachment_config = nullptr);
     void ThrowOnErrorStatus(const google::cloud::Status &status);
     bool CheckSSLError(const google::cloud::Status &status);
     bool CheckInvalidJsonError(const google::cloud::Status &status);

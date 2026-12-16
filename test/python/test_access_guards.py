@@ -9,9 +9,10 @@ Use run_mock_tests.py --suite access with an existing matching build. All creden
 are synthetic; metadata, OAuth and Storage Read endpoints run on loopback.
 """
 
-from pathlib import Path
+import json
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from mock_bigquery import DATASET, PROJECT, LocalBigQuery
@@ -44,16 +45,18 @@ class SQLLogicTests(unittest.TestCase):
     def test_external_access_sqllogic(self):
         with LocalBigQuery(reject_auth=True) as service:
             self.run_test_file(service, "misc/bigquery_external_access.test")
-            warmup = [
+            marker = [
                 i
                 for i, (_, path, payload) in enumerate(service.requests)
                 if path.endswith("/queries")
-                and payload.get("query") == "SELECT 42 AS answer -- external_access_setup"
+                and payload.get("query") == "SELECT 42 AS answer -- external_access_allowed"
                 and not payload.get("dryRun")
             ]
-            self.assertEqual(len(warmup), 1, service.requests)
-            self.assertEqual(service.requests[warmup[0] + 1 :], [])
-            self.assertEqual(service.grpc_requests, [])
+            self.assertEqual(len(marker), 1, service.requests)
+            self.assertEqual(service.requests[marker[0] + 1 :], [])
+            rpc_names = [name for name, _ in service.grpc_requests]
+            self.assertEqual(rpc_names.count("CreateReadSession"), 3)
+            self.assertGreaterEqual(rpc_names.count("ReadRows"), 3)
 
     def test_read_only_sqllogic(self):
         def statement_type(query):
@@ -99,35 +102,111 @@ class ExternalAccessTests(unittest.TestCase):
                 )
                 self.assert_denied(result, service)
 
-    def test_existing_attachment_sends_no_requests(self):
-        operations = {
-            "query_rest": lambda s: s.query_sql(),
-            "query_storage": lambda s: s.query_sql(rest=False),
-            "dry_run": lambda s: s.query_sql(extra=", dry_run := true"),
-            "execute": lambda s: "SELECT * FROM bigquery_execute('guarded', 'SELECT 42 AS answer');",
-            "execute_to_table": lambda s: (
-                "SELECT * FROM bigquery_execute('guarded', 'SELECT 42 AS answer', "
-                f"destination_table := '{DATASET}.target');"
-            ),
-            "jobs": lambda s: "SELECT * FROM bigquery_jobs('guarded');",
-            "job_by_id": lambda s: "SELECT * FROM bigquery_jobs('guarded', jobId := 'mock_query');",
-            "load": lambda s: (
-                f"SELECT * FROM bigquery_load('guarded', '{DATASET}.target', "
-                "source_uris := ['gs://synthetic-bucket/input.parquet']);"
-            ),
-            "extract": lambda s: (
-                f"SELECT * FROM bigquery_extract('guarded', source_table := '{DATASET}.target', "
-                "destination_uris := ['gs://synthetic-bucket/output.parquet'], format := 'PARQUET');"
-            ),
-            "catalog_scan": lambda s: f"SELECT * FROM guarded.{DATASET}.target;",
-            "attach": lambda s: s.attach_sql().replace("AS guarded", "AS another"),
-        }
-        for name, operation in operations.items():
-            with self.subTest(operation=name), LocalBigQuery() as service:
+    def test_new_and_replacement_attachments_send_no_requests(self):
+        for lock in (False, True):
+            for replace in (False, True):
+                with self.subTest(lock=lock, replace=replace), LocalBigQuery(reject_auth=True) as service:
+                    attempt = service.attach_sql().replace("SECRET guard_secret", "SECRET guard_oauth_secret")
+                    if replace:
+                        attempt = attempt.replace("ATTACH ", "ATTACH OR REPLACE ").replace(
+                            f"dataset={DATASET}", "dataset=replacement"
+                        )
+                    else:
+                        attempt = attempt.replace("AS guarded", "AS another")
+                    result = service.run_sql(
+                        service.secret_sql(oauth=True).replace("guard_secret", "guard_oauth_secret")
+                        + "\n"
+                        + service.attach_sql()
+                        + "SET enable_external_access=false;\n"
+                        + ("SET lock_configuration=true;\n" if lock else "")
+                        + attempt
+                    )
+                    self.assert_denied(result, service)
+
+    def test_attachment_keeps_original_secret_under_lockdown(self):
+        for scoped in (False, True):
+            with self.subTest(scoped=scoped), LocalBigQuery(reject_auth=True) as service:
+                attach = service.attach_sql()
+                if scoped:
+                    attach = attach.replace(", SECRET guard_secret", "")
                 result = service.run_sql(
-                    service.attach_sql() + "SET enable_external_access=false;\n" + operation(service)
+                    attach
+                    + "DROP SECRET guard_secret;\n"
+                    + service.secret_sql(oauth=True)
+                    + "SET enable_external_access=false; SET lock_configuration=true;\n"
+                    + service.query_sql()
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('"answer":42', result.stdout)
+                self.assertEqual(len(service.execution_requests()), 1, service.requests)
+                self.assertFalse(any(path == "/token" for _, path, _ in service.requests), service.requests)
+
+    def test_attachment_with_default_credentials_requires_external_access(self):
+        with LocalBigQuery() as service:
+            adc = Path(service.temp) / "fixture-adc.json"
+            adc.write_text(
+                json.dumps(
+                    {
+                        "type": "authorized_user",
+                        "refresh_token": "synthetic-refresh",
+                        "client_id": "synthetic-client",
+                        "client_secret": "synthetic-secret",
+                        "token_uri": f"{service.endpoint}/token",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result = service.run_shell(
+                service.attach_sql().replace(", SECRET guard_secret", "")
+                + "SET enable_external_access=false; SET lock_configuration=true;\n"
+                + service.query_sql(),
+                extra_env={"GOOGLE_APPLICATION_CREDENTIALS": str(adc)},
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("resolved at ATTACH", result.stderr)
+            self.assertEqual(service.requests, [("POST", "/token", None)])
+            self.assertEqual(service.grpc_requests, [])
+
+    def test_prepared_attachment_query_after_detach_sends_no_new_requests(self):
+        with LocalBigQuery() as service:
+            result = service.run_sql(
+                service.attach_sql()
+                + "PREPARE guarded_query AS "
+                + service.query_sql()
+                + "SET enable_external_access=false; SET lock_configuration=true;\n"
+                + "DETACH guarded; EXECUTE guarded_query;"
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(len(service.requests), 1, service.requests)
+            self.assertTrue(service.requests[0][2].get("dryRun"), service.requests)
+            self.assertEqual(service.grpc_requests, [])
+
+    def test_local_load_sources_under_lockdown_send_no_requests(self):
+        operations = ("source_file := 'unapproved.parquet'", "source_table := 'local_source'")
+        for source in operations:
+            with self.subTest(source=source), LocalBigQuery() as service:
+                result = service.run_sql(
+                    service.attach_sql()
+                    + "CREATE TEMP TABLE local_source AS SELECT 42 AS answer;\n"
+                    + "SET enable_external_access=false; SET lock_configuration=true;\n"
+                    + f"SELECT * FROM bigquery_load('guarded', '{DATASET}.target', {source});"
                 )
                 self.assert_denied(result, service)
+
+    def test_secret_file_uses_duckdb_path_allowlist(self):
+        with tempfile.TemporaryDirectory() as directory, LocalBigQuery() as service:
+            file = Path(directory) / "credentials.json"
+            file.write_text("{}", encoding="utf-8")
+            sql_path = file.as_posix().replace("'", "''")
+            create_secret = f"CREATE TEMPORARY SECRET path_guard (TYPE bigquery, SERVICE_ACCOUNT_PATH '{sql_path}');"
+            result = service.run_sql("SET enable_external_access=false; SET lock_configuration=true; " + create_secret)
+            self.assert_denied(result, service)
+            result = service.run_sql(
+                f"SET allowed_paths=['{sql_path}']; SET enable_external_access=false; SET lock_configuration=true; "
+                + create_secret
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("invalid service account JSON", result.stderr)
 
     def test_direct_functions_send_no_requests(self):
         operations = {
@@ -172,9 +251,8 @@ class ExternalAccessTests(unittest.TestCase):
         for rest in (True, False):
             with self.subTest(rest=rest), LocalBigQuery() as service:
                 result = service.run_sql(
-                    service.attach_sql()
-                    + "PREPARE guarded_query AS "
-                    + service.query_sql(rest=rest)
+                    "PREPARE guarded_query AS "
+                    + service.query_sql(rest=rest, attached=False)
                     + "SET enable_external_access=false;\nEXECUTE guarded_query;"
                 )
                 self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -184,7 +262,7 @@ class ExternalAccessTests(unittest.TestCase):
                 self.assertEqual(service.execution_requests(), [])
                 self.assertEqual(service.grpc_requests, [])
 
-    def test_cached_authentication_rechecks_external_access(self):
+    def test_cached_attachment_authentication_works_under_lockdown(self):
         with LocalBigQuery() as service:
             warmup = "SELECT 42 AS answer -- warmup"
             result = service.run_sql(
@@ -194,10 +272,8 @@ class ExternalAccessTests(unittest.TestCase):
                 + "SET enable_external_access=false;\n"
                 + service.query_sql()
             )
-            self.assertNotEqual(result.returncode, 0, result.stdout)
-            self.assertIn("Permission Error", result.stderr)
-            self.assertEqual(len(service.requests), 2, service.requests)
-            self.assertTrue(all(request[2].get("query") == warmup for request in service.requests))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(service.execution_requests()), 2, service.requests)
 
     def test_prepared_scan_rechecks_external_access(self):
         with LocalBigQuery() as service:
@@ -345,9 +421,12 @@ class ReadOnlyTests(unittest.TestCase):
             self.assertTrue(any("/projects/guard-billing/jobs" in path for _, path, _ in service.requests))
 
     def test_read_only_select_still_succeeds(self):
-        for rest in (True, False):
-            with self.subTest(rest=rest), LocalBigQuery() as service:
-                result = service.run_sql(service.attach_sql(read_only=True) + service.query_sql(rest=rest))
+        for rest, lock in ((True, False), (False, False), (True, True), (False, True)):
+            with self.subTest(rest=rest, lock=lock), LocalBigQuery() as service:
+                setup = service.attach_sql(read_only=True)
+                if lock:
+                    setup += "SET enable_external_access=false; SET lock_configuration=true;\n"
+                result = service.run_sql(setup + service.query_sql(rest=rest))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('"answer":42', result.stdout)
                 self.assertEqual(len(service.execution_requests()), 1)
