@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mock_bigquery import DATASET, PROJECT, LocalBigQuery
+from mock_bigquery import DATASET, PROJECT, LocalBigQuery, sql_string
 
 
 class SQLLogicTests(unittest.TestCase):
