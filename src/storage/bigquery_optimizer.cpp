@@ -98,7 +98,8 @@ static bool TryResolveGet(LogicalGet &get, BigqueryAggregateSource &source) {
     source.group_column_sql.clear();
 
     if (scan_bind) {
-        if (!scan_bind->bq_client) {
+        // An explicit attachment scan reads the table through Storage Read without submitting a query job.
+        if (!scan_bind->bq_client || scan_bind->scan_through_attachment) {
             return false;
         }
         source.config = scan_bind->bq_config;

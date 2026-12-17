@@ -223,6 +223,9 @@ SET lock_configuration = true;
 
 SELECT *
 FROM bigquery_query('bq', 'SELECT 1 AS answer');
+
+SELECT *
+FROM bigquery_scan('bq', 'my_dataset.my_table');
 ```
 
 <a id="refresh-metadata-and-detach"></a>

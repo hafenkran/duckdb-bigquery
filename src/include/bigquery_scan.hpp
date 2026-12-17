@@ -32,6 +32,7 @@ struct BigqueryScanBindData : public ArrowScanFunctionData {
     shared_ptr<BigqueryClient> bq_client;
     optional_ptr<BigqueryCatalog> bq_catalog;
     optional_ptr<BigqueryTableEntry> bq_table_entry;
+    bool scan_through_attachment = false;
 
     vector<string> names;
     vector<LogicalType> mapped_bq_types;
@@ -68,7 +69,7 @@ struct BigqueryScanLocalState : public ArrowScanLocalState {
 };
 
 struct BigqueryScanFunction : public TableFunction {
-    BigqueryScanFunction();
+    explicit BigqueryScanFunction(bool with_project_or_catalog = false);
 
     static unique_ptr<FunctionData> BigqueryScanBind(ClientContext &context,
                                                      TableFunctionBindInput &input,

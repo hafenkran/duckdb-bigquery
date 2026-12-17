@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Added `bigquery_scan(project_or_catalog, table)` to read tables through
+  existing BigQuery attachments, including anonymous query results.
+
 ### Changed
 
 - Updated the extension toolchain to DuckDB v2.0.1 and refreshed the matching

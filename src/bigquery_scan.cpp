@@ -15,6 +15,7 @@
 #include "bigquery_sql.hpp"
 #include "bigquery_utils.hpp"
 #include "storage/bigquery_table_entry.hpp"
+#include "storage/bigquery_transaction.hpp"
 
 #include <arrow/c/bridge.h>
 #include <arrow/util/iterator.h>
@@ -28,21 +29,61 @@ unique_ptr<ArrowArrayStreamWrapper> ProduceArrowScan(const ArrowScanFunctionData
 
 namespace bigquery {
 
+static optional_ptr<BigqueryCatalog> ResolveScanProject(ClientContext &context,
+                                                        const Value &project_value,
+                                                        BigqueryTableRef &table_ref) {
+    auto project_or_catalog = project_value.IsNull() ? string() : project_value.GetValue<string>();
+    if (project_or_catalog.empty()) {
+        throw BinderException("bigquery_scan: project_or_catalog must not be empty or NULL");
+    }
+
+    optional_ptr<BigqueryCatalog> catalog;
+    auto database = DatabaseManager::Get(context).GetDatabase(context, Identifier(project_or_catalog));
+    if (database) {
+        auto &attached_catalog = database->GetCatalog();
+        if (attached_catalog.GetCatalogType() != "bigquery") {
+            throw BinderException("bigquery_scan: '%s' is not an attached BigQuery database", project_or_catalog);
+        }
+        catalog = &attached_catalog.Cast<BigqueryCatalog>();
+    }
+    auto project = catalog ? catalog->GetProjectID() : project_or_catalog;
+    if (!table_ref.project_id.empty() && table_ref.project_id != project) {
+        throw BinderException("bigquery_scan: table project '%s' does not match project '%s' resolved from '%s'",
+                              table_ref.project_id,
+                              project,
+                              project_or_catalog);
+    }
+    table_ref.project_id = std::move(project);
+    return catalog;
+}
+
 unique_ptr<FunctionData> BigqueryScanFunction::BigqueryScanBind(ClientContext &context,
                                                                 TableFunctionBindInput &input,
                                                                 vector<LogicalType> &return_types,
                                                                 vector<Identifier> &names) {
-    if (input.inputs.empty()) {
+    if (input.inputs.empty() || input.inputs.back().IsNull()) {
         throw BinderException("bigquery_scan: table name must be provided");
     }
 
-    auto table_string = input.inputs[0].GetValue<string>();
+    auto table_string = input.inputs.back().GetValue<string>();
     auto table_ref = BigqueryUtils::ParseTableString(table_string);
+    optional_ptr<BigqueryCatalog> catalog;
+    if (input.inputs.size() == 2) {
+        if (table_ref.HasDatasetId() && !table_ref.HasTableId() && table_string.find_first_of(":/") == string::npos) {
+            table_ref = BigqueryUtils::ParseDatasetTableString(table_string);
+        }
+        catalog = ResolveScanProject(context, input.inputs.front(), table_ref);
+    }
     if (!table_ref.HasDatasetId() || !table_ref.HasTableId()) {
         throw BinderException("Invalid table string: %s", table_string);
     }
 
-    auto params = BigQueryCommonParameters::ParseFromNamedParameters(input.named_parameters);
+    if (catalog &&
+        (input.named_parameters.contains("billing_project") || input.named_parameters.contains("api_endpoint") ||
+         input.named_parameters.contains("grpc_endpoint"))) {
+        throw BinderException("bigquery_scan: billing_project, api_endpoint and grpc_endpoint are only supported "
+                              "when scanning a BigQuery project directly");
+    }
 
     Value filter_pushdown;
     if (context.TryGetCurrentSetting("bq_experimental_filter_pushdown", filter_pushdown)) {
@@ -51,13 +92,20 @@ unique_ptr<FunctionData> BigqueryScanFunction::BigqueryScanBind(ClientContext &c
 
     auto bind_data = make_uniq<BigqueryScanBindData>();
     bind_data->table_ref = table_ref;
+    auto params = BigQueryCommonParameters::ParseFromNamedParameters(input.named_parameters);
     bind_data->filter_condition = params.filter;
-    bind_data->bq_config = BigqueryConfig(table_ref.project_id)
-                               .SetDatasetId(table_ref.dataset_id)
-                               .SetBillingProjectId(params.billing_project)
-                               .SetApiEndpoint(params.api_endpoint)
-                               .SetGrpcEndpoint(params.grpc_endpoint);
-    bind_data->bq_client = make_shared_ptr<BigqueryClient>(context, bind_data->bq_config);
+    if (catalog) {
+        bind_data->bq_config = catalog->config;
+        bind_data->bq_client = BigqueryTransaction::Get(context, *catalog).GetBigqueryClient();
+        bind_data->scan_through_attachment = true;
+    } else {
+        bind_data->bq_config = BigqueryConfig(table_ref.project_id)
+                                   .SetDatasetId(table_ref.dataset_id)
+                                   .SetBillingProjectId(params.billing_project)
+                                   .SetApiEndpoint(params.api_endpoint)
+                                   .SetGrpcEndpoint(params.grpc_endpoint);
+        bind_data->bq_client = make_shared_ptr<BigqueryClient>(context, bind_data->bq_config);
+    }
 
     ColumnList columns;
     vector<unique_ptr<Constraint>> constraints;
@@ -463,9 +511,10 @@ static double BigqueryScanProgress(ClientContext &,
     return MinValue<double>(100, progress);
 }
 
-BigqueryScanFunction::BigqueryScanFunction()
+BigqueryScanFunction::BigqueryScanFunction(bool with_project_or_catalog)
     : TableFunction("bigquery_scan",
-                    {LogicalType::VARCHAR},
+                    with_project_or_catalog ? vector<LogicalType>{LogicalType::VARCHAR, LogicalType::VARCHAR}
+                                            : vector<LogicalType>{LogicalType::VARCHAR},
                     BigqueryScanFunction::BigqueryScanExecute,
                     BigqueryScanFunction::BigqueryScanBind,
                     BigqueryScanFunction::BigqueryScanInitGlobalState,

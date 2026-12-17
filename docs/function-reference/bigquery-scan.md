@@ -1,7 +1,7 @@
 # `bigquery_scan`
 
-Reads one native BigQuery table through the BigQuery Storage Read API without
-creating a DuckDB catalog.
+Reads one native BigQuery table through the BigQuery Storage Read API. The
+function can use a BigQuery attachment for connection settings and credentials.
 
 For a guided comparison with attached table reads, see
 [Reading and Queries](../user-guide/reading-and-queries.md#bigquery-scan).
@@ -19,17 +19,29 @@ SELECT *
   );
 ```
 
+The two-argument form takes a project ID or attached BigQuery catalog alias as
+`project_or_catalog`, just like [`bigquery_query`](bigquery-query.md).
+
+```sql
+SELECT * FROM bigquery_scan('my-gcp-project', 'my_dataset.duck_tbl');
+SELECT * FROM bigquery_scan('bq', 'my_dataset.duck_tbl');
+```
+
 ## Parameters
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `table` | `VARCHAR` | required | Fully qualified `project.dataset.table` identifier. |
-| `billing_project` | `VARCHAR` | storage project | Consumer project for billing and quota. |
+| `project_or_catalog` | `VARCHAR` | none | Project ID or attached BigQuery catalog alias in the two-argument form. |
+| `table` | `VARCHAR` | required | Fully qualified `project.dataset.table` identifier, or `dataset.table` when `project_or_catalog` is supplied. |
+| `billing_project` | `VARCHAR` | storage project | Consumer project for billing and quota on a direct scan. |
 | `filter` | `VARCHAR` | none | Explicit Storage Read row restriction. |
-| `api_endpoint` | `VARCHAR` | Google default | BigQuery REST endpoint override. |
-| `grpc_endpoint` | `VARCHAR` | Google default | Storage Read gRPC endpoint override. |
+| `api_endpoint` | `VARCHAR` | Google default | BigQuery REST endpoint override for direct scans. |
+| `grpc_endpoint` | `VARCHAR` | Google default | Storage Read gRPC endpoint override for direct scans. |
 
-The result columns and DuckDB types are derived from the BigQuery table schema.
+`bigquery_scan(project_or_catalog, table)` uses a matching BigQuery attachment
+and its credentials, billing project, and endpoints. Otherwise, it treats
+`project_or_catalog` as a project ID. Fully qualified table names must match the
+resolved project.
 
 ## Example
 

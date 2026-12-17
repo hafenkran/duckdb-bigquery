@@ -129,6 +129,13 @@ static void LoadInternal(ExtensionLoader &loader) {
         "Read a fully qualified native BigQuery table through the Storage Read API without creating a DuckDB catalog.",
         "SELECT * FROM bigquery_scan('my-gcp-project.my_dataset.my_table');",
         "read");
+    bigquery::RegisterDocumentedTableFunction(
+        loader,
+        bigquery::BigqueryScanFunction(true),
+        {"project_or_catalog", "table"},
+        "Read a native BigQuery table through the Storage Read API using a project ID or attached BigQuery catalog.",
+        "SELECT * FROM bigquery_scan('bq', 'my_dataset.my_table');",
+        "read");
 
     bigquery::BigqueryQueryFunction bigquery_query_function;
     bigquery::RegisterDocumentedTableFunction(
