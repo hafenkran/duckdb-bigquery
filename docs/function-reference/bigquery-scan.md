@@ -38,12 +38,10 @@ SELECT * FROM bigquery_scan('bq', 'my_dataset.duck_tbl');
 | `api_endpoint` | `VARCHAR` | Google default | BigQuery REST endpoint override for direct scans. |
 | `grpc_endpoint` | `VARCHAR` | Google default | Storage Read gRPC endpoint override for direct scans. |
 
-The result columns and DuckDB types are derived from the BigQuery table schema.
-In the two-argument form, `project_or_catalog` resolves to a matching BigQuery
-attachment or, when no catalog matches, to a project ID. A fully qualified table
-name must match the resolved project. An attachment supplies the credentials,
-billing project, and endpoints. The scan can target a table in a hidden dataset
-by its full name. DuckDB performs aggregations over attachment-backed scans locally.
+`bigquery_scan(project_or_catalog, table)` uses a matching BigQuery attachment
+and its credentials, billing project, and endpoints. Otherwise, it treats
+`project_or_catalog` as a project ID. Fully qualified table names must match the
+resolved project.
 
 ## Example
 
