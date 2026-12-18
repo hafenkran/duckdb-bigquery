@@ -205,7 +205,17 @@ static std::optional<string> TryReadJsonFile(ClientContext &context, const strin
         return std::nullopt;
     }
     auto &fs = FileSystem::GetFileSystem(context);
-    auto file = fs.OpenFile(file_path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
+    unique_ptr<FileHandle> file;
+    try {
+        file = fs.OpenFile(file_path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
+    } catch (const IOException &) {
+        // On Windows, OpenFile can throw for a missing parent directory even with NULL_IF_NOT_EXISTS.
+        auto metadata = fs.GetStatsIfExists(file_path);
+        if (!metadata || metadata->file_type != FileType::FILE_TYPE_REGULAR) {
+            return std::nullopt;
+        }
+        throw;
+    }
     if (!file || file->GetType() != FileType::FILE_TYPE_REGULAR) {
         return std::nullopt;
     }
