@@ -324,6 +324,27 @@ class ExternalAccessTests(unittest.TestCase):
             self.assertEqual(native.returncode, 0, native.stderr)
             self.assertIn('"answer":42', native.stdout)
 
+    def test_parallel_attachment_requests_retry_ca_failure(self):
+        broken_default = curl_ca_bundle_command(os.devnull)
+        with LocalBigQuery(rest_https=True) as service:
+            ca_path = sql_string(service.certificate)
+            statements = [f"SELECT {number} AS answer" for number in range(24)]
+            jobs = " UNION ALL ".join(
+                f"SELECT success FROM bigquery_execute('guarded', {sql_string(statement)})" for statement in statements
+            )
+            result = service.run_sql(
+                "SET threads=8; SET preserve_insertion_order=false;\n"
+                + f"SET allowed_paths = [{ca_path}];\n"
+                + service.attach_sql()
+                + "SET enable_external_access=false; SET lock_configuration=true;\n"
+                + f"SELECT count(*) AS executed FROM ({jobs}) WHERE success;",
+                extra_env={"SSL_CERT_FILE": str(service.certificate)},
+                command_prefix=broken_default,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f'"executed":{len(statements)}', result.stdout)
+            self.assertCountEqual([payload["query"] for _, _, payload in service.execution_requests()], statements)
+
     def test_attachment_ca_explicit_path_takes_precedence_and_requires_permission(self):
         with LocalBigQuery(rest_https=True) as service:
             ca_path = sql_string(service.certificate)

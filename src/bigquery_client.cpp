@@ -480,7 +480,7 @@ std::shared_ptr<google::cloud::Credentials> BigqueryClient::ResolveCredentials(c
 google::cloud::Options BigqueryClient::OptionsAPI() {
     auto attachment = GetRestrictedAttachment();
     auto options = attachment ? attachment->curl_options : CurlTransportOptions();
-    if (attachment && uses_attachment_ca_bundle_path) {
+    if (attachment && use_attachment_ca_bundle_path.load()) {
         const auto &path = attachment->fallback_ca_bundle_path;
         auto &fs = FileSystem::GetFileSystem(*context);
         auto stats = fs.GetStatsIfExists(path);
@@ -523,8 +523,9 @@ vector<BigqueryDatasetRef> BigqueryClient::GetDatasets() {
     auto request = google::cloud::bigquery::v2::ListDatasetsRequest();
     request.set_project_id(config.project_id);
 
+    const auto rest_options = OptionsAPI();
     auto dataset_client = make_shared_ptr<google::cloud::bigquerycontrol_v2::DatasetServiceClient>(
-        google::cloud::bigquerycontrol_v2::MakeDatasetServiceConnectionRest(OptionsAPI()));
+        google::cloud::bigquerycontrol_v2::MakeDatasetServiceConnectionRest(rest_options));
     auto datasets = dataset_client->ListDatasets(request);
 
     vector<BigqueryDatasetRef> result;
@@ -534,7 +535,7 @@ vector<BigqueryDatasetRef> BigqueryClient::GetDatasets() {
             if (CheckInvalidJsonError(dataset.status())) {
                 return result;
             }
-            if (CheckSSLError(dataset.status())) {
+            if (CheckSSLError(dataset.status(), &rest_options)) {
                 return GetDatasets();
             }
             throw BinderException(dataset.status().message());
@@ -559,8 +560,9 @@ vector<BigqueryTableRef> BigqueryClient::GetTables(const string &dataset_id) {
     request.set_project_id(config.project_id);
     request.set_dataset_id(dataset_id);
 
+    const auto rest_options = OptionsAPI();
     auto table_client = make_shared_ptr<google::cloud::bigquerycontrol_v2::TableServiceClient>(
-        google::cloud::bigquerycontrol_v2::MakeTableServiceConnectionRest(OptionsAPI()));
+        google::cloud::bigquerycontrol_v2::MakeTableServiceConnectionRest(rest_options));
     auto tables = table_client->ListTables(request);
 
     vector<BigqueryTableRef> table_names;
@@ -570,7 +572,7 @@ vector<BigqueryTableRef> BigqueryClient::GetTables(const string &dataset_id) {
             if (CheckInvalidJsonError(table.status())) {
                 return table_names;
             }
-            if (CheckSSLError(table.status())) {
+            if (CheckSSLError(table.status(), &rest_options)) {
                 return GetTables(dataset_id);
             }
             throw InternalException(table.status().message());
@@ -591,8 +593,9 @@ vector<BigqueryTableRef> BigqueryClient::GetTables(const string &dataset_id) {
 BigqueryDatasetRef BigqueryClient::GetDataset(const string &dataset_id) {
     CheckAuthentication();
 
+    const auto rest_options = OptionsAPI();
     auto client = make_shared_ptr<google::cloud::bigquerycontrol_v2::DatasetServiceClient>(
-        google::cloud::bigquerycontrol_v2::MakeDatasetServiceConnectionRest(OptionsAPI()));
+        google::cloud::bigquerycontrol_v2::MakeDatasetServiceConnectionRest(rest_options));
 
     auto request = google::cloud::bigquery::v2::GetDatasetRequest();
     request.set_project_id(config.project_id);
@@ -601,7 +604,7 @@ BigqueryDatasetRef BigqueryClient::GetDataset(const string &dataset_id) {
     auto response = client->GetDataset(request);
     if (!response.ok()) {
         ThrowOnErrorStatus(response.status());
-        if (CheckSSLError(response.status())) {
+        if (CheckSSLError(response.status(), &rest_options)) {
             return GetDataset(dataset_id);
         }
         throw InternalException(response.status().message());
@@ -620,8 +623,9 @@ BigqueryDatasetRef BigqueryClient::GetDataset(const string &dataset_id) {
 vector<google::cloud::bigquery::v2::ListFormatJob> BigqueryClient::ListJobs(const ListJobsParams &params) {
     CheckAuthentication();
 
+    const auto rest_options = OptionsAPI();
     auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(OptionsAPI()));
+        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
 
     auto request = google::cloud::bigquery::v2::ListJobsRequest();
     request.set_project_id(config.project_id);
@@ -688,7 +692,7 @@ vector<google::cloud::bigquery::v2::ListFormatJob> BigqueryClient::ListJobs(cons
     for (const auto &job : response) {
         if (!job.ok()) {
             ThrowOnErrorStatus(job.status());
-            if (CheckSSLError(job.status())) {
+            if (CheckSSLError(job.status(), &rest_options)) {
                 return ListJobs(params);
             }
             throw BinderException(job.status().message());
@@ -712,8 +716,9 @@ google::cloud::bigquery::v2::Job BigqueryClient::GetJobByReference(
 
     CheckAuthentication();
 
+    const auto rest_options = OptionsAPI();
     auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(OptionsAPI()));
+        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
 
     auto request = google::cloud::bigquery::v2::GetJobRequest();
     request.set_project_id(job_ref.project_id());
@@ -725,7 +730,7 @@ google::cloud::bigquery::v2::Job BigqueryClient::GetJobByReference(
     auto response = client.GetJob(request);
     if (!response.ok()) {
         ThrowOnErrorStatus(response.status());
-        if (CheckSSLError(response.status())) {
+        if (CheckSSLError(response.status(), &rest_options)) {
             return GetJobByReference(job_ref);
         }
         throw BinderException(response.status().message());
@@ -742,8 +747,9 @@ google::cloud::bigquery::v2::Job BigqueryClient::GetJob(const string &job_id, co
 
     CheckAuthentication();
 
+    const auto rest_options = OptionsAPI();
     auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(OptionsAPI()));
+        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
 
     auto request = google::cloud::bigquery::v2::GetJobRequest();
     request.set_project_id(config.BillingProject());
@@ -755,7 +761,7 @@ google::cloud::bigquery::v2::Job BigqueryClient::GetJob(const string &job_id, co
     auto response = client.GetJob(request);
     if (!response.ok()) {
         ThrowOnErrorStatus(response.status());
-        if (CheckSSLError(response.status())) {
+        if (CheckSSLError(response.status(), &rest_options)) {
             return GetJob(job_id, location);
         }
         throw BinderException(response.status().message());
@@ -773,14 +779,15 @@ google::cloud::bigquery::v2::Job BigqueryClient::LoadFile(const BigqueryTableRef
     }
     CheckAuthentication();
 
+    const auto rest_options = OptionsAPI();
     auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(OptionsAPI()));
+        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
 
     auto response = InsertLoadJobInternal(client, destination_table, file_path, options);
     if (!response.ok()) {
         ThrowOnErrorStatus(response.status());
 
-        if (CheckSSLError(response.status())) {
+        if (CheckSSLError(response.status(), &rest_options)) {
             return LoadFile(destination_table, file_path, options);
         }
 
@@ -814,14 +821,15 @@ google::cloud::bigquery::v2::Job BigqueryClient::LoadUris(const BigqueryTableRef
 
     CheckAuthentication();
 
+    const auto rest_options = OptionsAPI();
     auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(OptionsAPI()));
+        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
 
     auto response = InsertLoadJobFromUrisInternal(client, destination_table, source_uris, options);
     if (!response.ok()) {
         ThrowOnErrorStatus(response.status());
 
-        if (CheckSSLError(response.status())) {
+        if (CheckSSLError(response.status(), &rest_options)) {
             return LoadUris(destination_table, source_uris, options);
         }
 
@@ -888,8 +896,9 @@ google::cloud::bigquery::v2::Job BigqueryClient::ExecuteQueryToTable(const strin
 
     CheckAuthentication();
 
+    const auto rest_options = OptionsAPI();
     auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(OptionsAPI()));
+        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
 
     auto request =
         BuildQueryJobRequest(query, destination_table, write_disposition, create_disposition, location, labels);
@@ -897,7 +906,7 @@ google::cloud::bigquery::v2::Job BigqueryClient::ExecuteQueryToTable(const strin
     if (!response.ok()) {
         ThrowOnErrorStatus(response.status());
 
-        if (CheckSSLError(response.status())) {
+        if (CheckSSLError(response.status(), &rest_options)) {
             return ExecuteQueryToTable(query,
                                        destination_table,
                                        write_disposition,
@@ -951,8 +960,9 @@ google::cloud::bigquery::v2::Job BigqueryClient::ExtractTableToGcs(const Bigquer
 
     CheckAuthentication();
 
+    const auto rest_options = OptionsAPI();
     auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(OptionsAPI()));
+        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
 
     auto response = InsertExtractJobInternal(client,
                                              source_table,
@@ -967,7 +977,7 @@ google::cloud::bigquery::v2::Job BigqueryClient::ExtractTableToGcs(const Bigquer
     if (!response.ok()) {
         ThrowOnErrorStatus(response.status());
 
-        if (CheckSSLError(response.status())) {
+        if (CheckSSLError(response.status(), &rest_options)) {
             return ExtractTableToGcs(source_table,
                                      destination_uris,
                                      destination_format,
@@ -1044,8 +1054,9 @@ google::cloud::bigquery::v2::Job BigqueryClient::LoadDuckDBTable(const string &t
 BigqueryTableRef BigqueryClient::GetTable(const string &dataset_id, const string &table_id) {
     CheckAuthentication();
 
+    const auto rest_options = OptionsAPI();
     auto client = make_shared_ptr<google::cloud::bigquerycontrol_v2::TableServiceClient>(
-        google::cloud::bigquerycontrol_v2::MakeTableServiceConnectionRest(OptionsAPI()));
+        google::cloud::bigquerycontrol_v2::MakeTableServiceConnectionRest(rest_options));
 
     auto request = google::cloud::bigquery::v2::GetTableRequest();
     request.set_project_id(config.project_id);
@@ -1055,7 +1066,7 @@ BigqueryTableRef BigqueryClient::GetTable(const string &dataset_id, const string
     auto response = client->GetTable(request);
     if (!response.ok()) {
         ThrowOnErrorStatus(response.status());
-        if (CheckSSLError(response.status())) {
+        if (CheckSSLError(response.status(), &rest_options)) {
             return GetTable(dataset_id, table_id);
         }
         throw InternalException(response.status().message());
@@ -1097,8 +1108,9 @@ bool BigqueryClient::DatasetExists(const string &dataset_id) {
 bool BigqueryClient::TableExists(const string &dataset_id, const string &table_id) {
     CheckAuthentication();
 
+    const auto rest_options = OptionsAPI();
     auto client = google::cloud::bigquerycontrol_v2::TableServiceClient(
-        google::cloud::bigquerycontrol_v2::MakeTableServiceConnectionRest(OptionsAPI()));
+        google::cloud::bigquerycontrol_v2::MakeTableServiceConnectionRest(rest_options));
 
     auto request = google::cloud::bigquery::v2::GetTableRequest();
     request.set_project_id(config.project_id);
@@ -1112,7 +1124,7 @@ bool BigqueryClient::TableExists(const string &dataset_id, const string &table_i
             return false;
         }
         ThrowOnErrorStatus(response.status());
-        if (CheckSSLError(response.status())) {
+        if (CheckSSLError(response.status(), &rest_options)) {
             return TableExists(dataset_id, table_id);
         }
         std::cerr << "Error: " << response.status().message() << "\n";
@@ -1275,8 +1287,9 @@ bool BigqueryClient::TryGetTableInfo(const string &dataset_id,
                                      vector<unique_ptr<Constraint>> &res_constraints) {
     CheckAuthentication();
 
+    const auto rest_options = OptionsAPI();
     auto client = make_shared_ptr<google::cloud::bigquerycontrol_v2::TableServiceClient>(
-        google::cloud::bigquerycontrol_v2::MakeTableServiceConnectionRest(OptionsAPI()));
+        google::cloud::bigquerycontrol_v2::MakeTableServiceConnectionRest(rest_options));
 
     auto request = google::cloud::bigquery::v2::GetTableRequest();
     request.set_project_id(config.project_id);
@@ -1285,7 +1298,7 @@ bool BigqueryClient::TryGetTableInfo(const string &dataset_id,
 
     auto response = client->GetTable(request);
     if (!response.ok()) {
-        if (CheckSSLError(response.status())) {
+        if (CheckSSLError(response.status(), &rest_options)) {
             return TryGetTableInfo(dataset_id, table_id, res_columns, res_constraints);
         }
         if (response.status().code() == google::cloud::StatusCode::kNotFound) {
@@ -1351,12 +1364,13 @@ google::cloud::bigquery::v2::TableSchema BigqueryClient::GetReadOnlyQuerySchema(
         if (context->IsInterrupted()) {
             throw InterruptException();
         }
+        const auto rest_options = OptionsAPI();
         auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-            google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(OptionsAPI()));
+            google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
         auto response = client.InsertJob(request);
         if (!response.ok()) {
             ThrowOnErrorStatus(response.status());
-            if (CheckSSLError(response.status())) {
+            if (CheckSSLError(response.status(), &rest_options)) {
                 continue;
             }
             throw BinderException("BigQuery read-only query validation failed: %s", response.status().message());
@@ -1461,8 +1475,9 @@ google::cloud::bigquery::v2::QueryResponse BigqueryClient::ExecuteQuery(const st
             throw InterruptException();
         }
 
+        const auto rest_options = OptionsAPI();
         auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-            google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(OptionsAPI()));
+            google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
         auto response = PostQueryJobInternal(client,
                                              query,
                                              location,
@@ -1473,7 +1488,7 @@ google::cloud::bigquery::v2::QueryResponse BigqueryClient::ExecuteQuery(const st
         if (!response.ok()) {
             ThrowOnErrorStatus(response.status());
 
-            if (CheckSSLError(response.status())) {
+            if (CheckSSLError(response.status(), &rest_options)) {
                 if (wait_until.has_value()) {
                     request_timeout_ms = RemainingWaitTimeMs(wait_until.value());
                     if (request_timeout_ms == 0) {
@@ -1527,14 +1542,15 @@ google::cloud::bigquery::v2::GetQueryResultsResponse BigqueryClient::GetQueryRes
     const string &page_token) {
     CheckAuthentication();
 
+    const auto rest_options = OptionsAPI();
     auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(OptionsAPI()));
+        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
 
     auto response =
         GetQueryResultsInternal(client, job_ref, page_token, QueryRequestTimeoutMs(BigquerySettings::QueryTimeoutMs()));
     if (!response) {
         ThrowOnErrorStatus(response.status());
-        if (CheckSSLError(response.status())) {
+        if (CheckSSLError(response.status(), &rest_options)) {
             return GetQueryResults(job_ref, page_token);
         }
         throw BinderException("GetQueryResults failed: " + response.status().message());
@@ -1593,15 +1609,16 @@ google::cloud::bigquery::v2::GetQueryResultsResponse BigqueryClient::GetQueryRes
             }
         }
 
+        const auto rest_options = OptionsAPI();
         auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-            google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(OptionsAPI()));
+            google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
         auto response = GetQueryResultsInternal(client, job_ref, "", timeout_ms);
         if (response.ok()) {
             return *response;
         }
 
         ThrowOnErrorStatus(response.status());
-        if (!CheckSSLError(response.status())) {
+        if (!CheckSSLError(response.status(), &rest_options)) {
             throw BinderException("GetQueryResults failed: " + response.status().message());
         }
     }
@@ -2125,8 +2142,9 @@ google::cloud::bigquery::v2::Job BigqueryClient::GetJobForCompletion(
         }
 
         CheckAuthentication();
+        const auto rest_options = OptionsAPI();
         auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-            google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(OptionsAPI()));
+            google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
         auto request = google::cloud::bigquery::v2::GetJobRequest();
         request.set_project_id(job_ref.project_id());
         request.set_job_id(job_ref.job_id());
@@ -2140,7 +2158,7 @@ google::cloud::bigquery::v2::Job BigqueryClient::GetJobForCompletion(
         }
 
         ThrowOnErrorStatus(response.status());
-        if (!CheckSSLError(response.status())) {
+        if (!CheckSSLError(response.status(), &rest_options)) {
             throw BinderException(response.status().message());
         }
     }
@@ -2241,7 +2259,7 @@ void BigqueryClient::InitializeAttachment(ClientContext &context, BigqueryConfig
 
 void BigqueryClient::CheckAuthentication(BigqueryConfig *attachment_config) {
     auto attachment = GetRestrictedAttachment();
-    if (authentication_checked) {
+    if (authentication_checked.load()) {
         return;
     }
 
@@ -2253,7 +2271,7 @@ void BigqueryClient::CheckAuthentication(BigqueryConfig *attachment_config) {
         auto oauth2_credentials = google::cloud::rest_internal::MapCredentials(*credentials);
         auto access_token = oauth2_credentials->GetToken(std::chrono::system_clock::now());
         if (access_token) {
-            authentication_checked = true;
+            authentication_checked.store(true);
             if (attachment_config) {
                 auto initialized_attachment = make_shared_ptr<BigqueryAttachment>();
                 if (supports_lockdown) {
@@ -2270,7 +2288,7 @@ void BigqueryClient::CheckAuthentication(BigqueryConfig *attachment_config) {
             }
             return;
         }
-        if (attempt == 0 && CheckSSLError(access_token.status(), false)) {
+        if (attempt == 0 && CheckSSLError(access_token.status(), nullptr)) {
             continue;
         }
         throw InvalidInputException(BigqueryAuthenticationFailureMessage(access_token.status().message()));
@@ -2345,17 +2363,18 @@ void BigqueryClient::ThrowOnErrorStatus(const google::cloud::Status &status) {
     }
 }
 
-bool BigqueryClient::CheckSSLError(const google::cloud::Status &status, bool allow_attachment_fallback) {
+bool BigqueryClient::CheckSSLError(const google::cloud::Status &status, const google::cloud::Options *rest_options) {
     if (status.code() != google::cloud::StatusCode::kUnknown ||
         status.message().find("CURL error [77]=") == string::npos) {
         return false;
     }
     if (auto attachment = GetRestrictedAttachment()) {
-        if (!allow_attachment_fallback || uses_attachment_ca_bundle_path ||
+        // Another request may have selected the fallback while this one was in flight.
+        if (!rest_options || !rest_options->get<google::cloud::CARootsFilePathOption>().empty() ||
             attachment->fallback_ca_bundle_path.empty()) {
             return false;
         }
-        uses_attachment_ca_bundle_path = true;
+        use_attachment_ca_bundle_path.store(true);
         return true;
     }
     if (uses_custom_ca_bundle_path || !BigquerySettings::CurlCaBundlePath().empty()) {

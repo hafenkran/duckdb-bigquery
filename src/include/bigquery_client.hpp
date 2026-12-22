@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <map>
@@ -299,14 +300,14 @@ private:
 
     void CheckAuthentication(BigqueryConfig *attachment_config = nullptr);
     void ThrowOnErrorStatus(const google::cloud::Status &status);
-    bool CheckSSLError(const google::cloud::Status &status, bool allow_attachment_fallback = true);
+    bool CheckSSLError(const google::cloud::Status &status, const google::cloud::Options *rest_options);
     bool CheckInvalidJsonError(const google::cloud::Status &status);
 
 private:
     BigqueryConfig config;
     bool uses_custom_ca_bundle_path = false;
-    bool uses_attachment_ca_bundle_path = false;
-    bool authentication_checked = false;
+    std::atomic<bool> use_attachment_ca_bundle_path{false};
+    std::atomic<bool> authentication_checked{false};
     optional_ptr<ClientContext> context;
 };
 
