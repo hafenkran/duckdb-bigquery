@@ -1,22 +1,23 @@
 """Shared loopback servers and DuckDB process helpers for BigQuery tests."""
 
+import json
+import os
+import ssl
+import subprocess
+import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
-import os
 from pathlib import Path
-import subprocess
-import tempfile
-import threading
 from urllib.parse import parse_qs, urlparse
 
 import grpc
-from google.cloud.bigquery_storage_v1 import types
 import pyarrow as pa
+from google.cloud.bigquery_storage_v1 import types
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = "duckdb-access-test"
@@ -71,6 +72,8 @@ class JSONHandler(BaseHTTPRequestHandler):
 
 
 class LocalService:
+    rest_https = False
+
     def __enter__(self):
         self.resources = ExitStack()
         try:
@@ -114,6 +117,10 @@ class LocalService:
 
             self.rest = ThreadingHTTPServer(("127.0.0.1", 0), self.http_handler())
             self.resources.callback(self.rest.server_close)
+            if self.rest_https:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.load_cert_chain(self.certificate, private_key)
+                self.rest.socket = context.wrap_socket(self.rest.socket, server_side=True)
             thread = threading.Thread(target=self.rest.serve_forever, daemon=True)
             thread.start()
             self.resources.callback(thread.join)
@@ -128,7 +135,8 @@ class LocalService:
 
     @property
     def endpoint(self):
-        return f"http://127.0.0.1:{self.rest.server_port}"
+        scheme = "https" if self.rest_https else "http"
+        return f"{scheme}://127.0.0.1:{self.rest.server_port}"
 
     def environment(self, extra=None):
         env = dict(os.environ)
@@ -141,9 +149,9 @@ class LocalService:
         env.update(extra or {})
         return env
 
-    def run_shell(self, sql, *, changes=False, extra_env=None):
+    def run_shell(self, sql, *, changes=False, extra_env=None, command_prefix=()):
         return subprocess.run(
-            [str(BINARIES.shell), "-init", os.devnull, "-unsigned", "-batch", "-json"],
+            [*command_prefix, str(BINARIES.shell), "-init", os.devnull, "-unsigned", "-batch", "-json"],
             input=".bail on\n"
             + (".changes on\n" if changes else "")
             + f"LOAD {sql_string(BINARIES.extension)};\n"
@@ -174,11 +182,20 @@ class LocalService:
 
 
 class LocalBigQuery(LocalService):
-    def __init__(self, statement_type="SELECT", reject_auth=False, validation_error=False, anonymous_result=None):
+    def __init__(
+        self,
+        statement_type="SELECT",
+        reject_auth=False,
+        validation_error=False,
+        anonymous_result=None,
+        *,
+        rest_https=False,
+    ):
         self.statement_type = statement_type
         self.reject_auth = reject_auth
         self.validation_error = validation_error
         self.anonymous_result = anonymous_result
+        self.rest_https = rest_https
         self.requests = []
         self.uploads = []
         self.grpc_requests = []
@@ -362,9 +379,9 @@ class LocalBigQuery(LocalService):
             options += f", api_endpoint := '{self.endpoint}', grpc_endpoint := '127.0.0.1:{self.grpc_port}'"
         return f"SELECT * FROM bigquery_query('{target}', {sql_string(query)}{options}{extra});"
 
-    def run_sql(self, sql, oauth=False):
+    def run_sql(self, sql, oauth=False, *, extra_env=None, command_prefix=()):
         setup = "SET bq_experimental_use_info_schema=false;\n" + self.secret_sql(oauth) + "\n"
-        return self.run_shell(setup + sql)
+        return self.run_shell(setup + sql, extra_env=extra_env, command_prefix=command_prefix)
 
     def execution_requests(self):
         return [
