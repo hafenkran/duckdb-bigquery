@@ -11,13 +11,18 @@ are synthetic; metadata, OAuth and Storage Read endpoints run on loopback.
 
 import json
 import os
-import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mock_bigquery import DATASET, PROJECT, LocalBigQuery, sql_string
+from mock_bigquery import (
+    DATASET,
+    PROJECT,
+    LocalBigQuery,
+    curl_ca_bundle_command,
+    sql_string,
+)
 
 
 class SQLLogicTests(unittest.TestCase):
@@ -281,17 +286,10 @@ class ExternalAccessTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(service.execution_requests()), 2, service.requests)
 
-    @unittest.skipUnless(
-        os.environ.get("BQ_TEST_CURL_CA_BUNDLE") and shutil.which("bwrap"),
-        "Set BQ_TEST_CURL_CA_BUNDLE to the test build's libcurl CA file and install bwrap",
-    )
     def test_attachment_ca_fallback_after_curl_error_77(self):
+        broken_default = curl_ca_bundle_command(os.devnull)
         with LocalBigQuery(rest_https=True) as service:
             ca_path = sql_string(service.certificate)
-            builtin_bundle = Path(os.environ["BQ_TEST_CURL_CA_BUNDLE"]).resolve(strict=True)
-            sandbox = ("bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--ro-bind")
-            broken_default = (*sandbox, os.devnull, str(builtin_bundle), "--")
-            working_default = (*sandbox, str(service.certificate), str(builtin_bundle), "--")
             sql = (
                 service.attach_sql()
                 + "SET enable_external_access=false; SET lock_configuration=true;\n"
@@ -320,7 +318,9 @@ class ExternalAccessTests(unittest.TestCase):
             self.assertEqual(len(service.execution_requests()), 2, service.requests)
             self.assertEqual(service.grpc_requests, [])
 
-            native = service.run_sql(sql, extra_env=extra_env, command_prefix=working_default)
+            native = service.run_sql(
+                sql, extra_env=extra_env, command_prefix=curl_ca_bundle_command(service.certificate)
+            )
             self.assertEqual(native.returncode, 0, native.stderr)
             self.assertIn('"answer":42', native.stdout)
 

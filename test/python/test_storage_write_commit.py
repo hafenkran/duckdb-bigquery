@@ -9,14 +9,20 @@ Use run_mock_tests.py --suite write with an existing matching build. This test d
 not build the extension, use real credentials, or contact BigQuery.
 """
 
+import os
 import subprocess
 import unittest
 from urllib.parse import urlparse
 
 import grpc
 from google.cloud.bigquery_storage_v1 import types
-
-from mock_bigquery import JSONHandler, LocalService, unary_rpc
+from mock_bigquery import (
+    JSONHandler,
+    LocalService,
+    curl_ca_bundle_command,
+    sql_string,
+    unary_rpc,
+)
 
 PROJECT = "duckdb-commit-test"
 DATASET = "commit_test"
@@ -26,9 +32,10 @@ SUCCESS_MARKER = "insert_commit_confirmed"
 
 
 class LocalStorageWrite(LocalService):
-    def __init__(self, response=None, transport_error=None):
+    def __init__(self, response=None, transport_error=None, *, rest_https=False):
         self.response = response if response is not None else types.BatchCommitWriteStreamsResponse()
         self.transport_error = transport_error
+        self.rest_https = rest_https
         self.appended_rows = 0
         self.calls = []
 
@@ -95,22 +102,25 @@ class LocalStorageWrite(LocalService):
             context.abort(self.transport_error, "synthetic commit transport failure")
         return self.response
 
-    def insert(self):
+    def attach_sql(self):
         dsn = (
-            f"project={PROJECT} dataset={DATASET} "
-            f"api_endpoint=http://127.0.0.1:{self.rest.server_port} "
-            f"grpc_endpoint=127.0.0.1:{self.grpc_port}"
+            f"project={PROJECT} dataset={DATASET} api_endpoint={self.endpoint} grpc_endpoint=127.0.0.1:{self.grpc_port}"
         )
-        sql = f"""
+        return f"""
             SET bq_experimental_use_info_schema=false;
             CREATE TEMPORARY SECRET commit_test_secret (
                 TYPE bigquery, SCOPE 'bq://{PROJECT}', ACCESS_TOKEN 'synthetic-test-token'
             );
-            ATTACH '{dsn}'
+            ATTACH {sql_string(dsn)}
                 AS bq (TYPE bigquery, SECRET commit_test_secret);
-            INSERT INTO bq.{DATASET}.target VALUES (11), (22);
-            SELECT '{SUCCESS_MARKER}' AS outcome;
         """
+
+    def insert(self):
+        sql = (
+            self.attach_sql()
+            + f"INSERT INTO bq.{DATASET}.target VALUES (11), (22);\n"
+            + f"SELECT '{SUCCESS_MARKER}' AS outcome;"
+        )
         try:
             return self.run_shell(sql, changes=True)
         except subprocess.TimeoutExpired as error:
@@ -143,6 +153,30 @@ class StorageWriteCommitTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(SUCCESS_MARKER, result.stdout)
         self.assertRegex(result.stdout, r"(?m)^changes:\s+2\s+total_changes:\s+2$")
+
+    def test_insert_into_cached_table_retries_ca_failure(self):
+        broken_default = curl_ca_bundle_command(os.devnull)
+        response = types.BatchCommitWriteStreamsResponse(commit_time={"seconds": 1})
+        with LocalStorageWrite(response, rest_https=True) as service:
+            sql = (
+                f"SET allowed_paths = [{sql_string(service.certificate)}];\n"
+                + service.attach_sql()
+                + "SET enable_external_access=false; SET lock_configuration=true;\n"
+                + f"BEGIN; DESCRIBE bq.{DATASET}.target; COMMIT;\n"
+                + f"INSERT INTO bq.{DATASET}.target VALUES (11), (22);\n"
+                + f"SELECT '{SUCCESS_MARKER}' AS outcome;"
+            )
+            try:
+                result = service.run_shell(
+                    sql, command_prefix=broken_default, extra_env={"SSL_CERT_FILE": str(service.certificate)}
+                )
+            except subprocess.TimeoutExpired as error:
+                raise AssertionError(f"INSERT into cached table timed out: {error.stderr!r}") from None
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(SUCCESS_MARKER, result.stdout)
+            self.assertEqual(service.appended_rows, 2)
+            self.assertEqual([name for name, _ in service.calls].count("commit"), 1)
 
     def test_stream_error_fails_insert(self):
         response = types.BatchCommitWriteStreamsResponse(

@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import ssl
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import SkipTest
 from urllib.parse import parse_qs, urlparse
 
 import grpc
@@ -48,6 +50,15 @@ BINARIES = TestBinaries()
 
 def sql_string(value):
     return "'" + str(value).replace("'", "''") + "'"
+
+
+def curl_ca_bundle_command(bundle):
+    builtin_bundle = os.environ.get("BQ_TEST_CURL_CA_BUNDLE")
+    bwrap = shutil.which("bwrap")
+    if not builtin_bundle or not bwrap:
+        raise SkipTest("Set BQ_TEST_CURL_CA_BUNDLE to the test build's libcurl CA file and install bwrap")
+    target = Path(builtin_bundle).resolve(strict=True)
+    return (bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--ro-bind", str(bundle), str(target), "--")
 
 
 def unary_rpc(request_type, response_type, callback):

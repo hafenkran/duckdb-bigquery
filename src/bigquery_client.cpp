@@ -1112,6 +1112,9 @@ bool BigqueryClient::TableExists(const string &dataset_id, const string &table_i
             return false;
         }
         ThrowOnErrorStatus(response.status());
+        if (CheckSSLError(response.status())) {
+            return TableExists(dataset_id, table_id);
+        }
         std::cerr << "Error: " << response.status().message() << "\n";
         return false;
     }
