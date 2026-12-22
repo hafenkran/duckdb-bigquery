@@ -67,6 +67,7 @@ struct BigqueryAttachment {
     //! Only providers that can reuse credentials without rediscovering a local source under lockdown.
     std::shared_ptr<google::cloud::Credentials> credentials;
     google::cloud::Options curl_options;
+    string fallback_ca_bundle_path;
     mutable std::atomic<bool> revoked{false};
 };
 
@@ -479,6 +480,17 @@ std::shared_ptr<google::cloud::Credentials> BigqueryClient::ResolveCredentials(c
 google::cloud::Options BigqueryClient::OptionsAPI() {
     auto attachment = GetRestrictedAttachment();
     auto options = attachment ? attachment->curl_options : CurlTransportOptions();
+    if (attachment && uses_attachment_ca_bundle_path) {
+        const auto &path = attachment->fallback_ca_bundle_path;
+        auto &fs = FileSystem::GetFileSystem(*context);
+        auto stats = fs.GetStatsIfExists(path);
+        if (!stats || stats->file_type != FileType::FILE_TYPE_REGULAR) {
+            throw IOException("BigQuery CA bundle path is not a regular file: %s", path);
+        }
+        // The SDK opens the CA file again after DuckDB checks access.
+        fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+        options.set<google::cloud::CARootsFilePathOption>(path);
+    }
     // Set default credentials if no secret credentials were set
     options.set<google::cloud::UnifiedCredentialsOption>(
         attachment ? attachment->credentials : ResolveCredentials(BigqueryAuthOptions(options), false));
@@ -2243,13 +2255,19 @@ void BigqueryClient::CheckAuthentication(BigqueryConfig *attachment_config) {
                 auto initialized_attachment = make_shared_ptr<BigqueryAttachment>();
                 if (supports_lockdown) {
                     initialized_attachment->credentials = std::move(credentials);
+                    if (curl_options.get<google::cloud::CARootsFilePathOption>().empty()) {
+                        auto path = DetectCAPath();
+                        if (!path.empty() && !FileSystem::IsRemoteFile(path)) {
+                            initialized_attachment->fallback_ca_bundle_path = std::move(path);
+                        }
+                    }
                     initialized_attachment->curl_options = std::move(curl_options);
                 }
                 attachment_config->attachment = std::move(initialized_attachment);
             }
             return;
         }
-        if (attempt == 0 && CheckSSLError(access_token.status())) {
+        if (attempt == 0 && CheckSSLError(access_token.status(), false)) {
             continue;
         }
         throw InvalidInputException(BigqueryAuthenticationFailureMessage(access_token.status().message()));
@@ -2324,18 +2342,25 @@ void BigqueryClient::ThrowOnErrorStatus(const google::cloud::Status &status) {
     }
 }
 
-bool BigqueryClient::CheckSSLError(const google::cloud::Status &status) {
-    if (!Settings::Get<EnableExternalAccessSetting>(*context)) {
+bool BigqueryClient::CheckSSLError(const google::cloud::Status &status, bool allow_attachment_fallback) {
+    if (status.code() != google::cloud::StatusCode::kUnknown ||
+        status.message().find("CURL error [77]=") == string::npos) {
         return false;
     }
-    if (status.message().find("Problem with the SSL CA cert") != std::string::npos) {
-        if (!uses_custom_ca_bundle_path && BigquerySettings::CurlCaBundlePath().empty()) {
-            uses_custom_ca_bundle_path = true;
-            BigquerySettings::TryDetectCurlCaBundlePath();
-            return true;
+    if (auto attachment = GetRestrictedAttachment()) {
+        if (!allow_attachment_fallback || uses_attachment_ca_bundle_path ||
+            attachment->fallback_ca_bundle_path.empty()) {
+            return false;
         }
+        uses_attachment_ca_bundle_path = true;
+        return true;
     }
-    return false;
+    if (uses_custom_ca_bundle_path || !BigquerySettings::CurlCaBundlePath().empty()) {
+        return false;
+    }
+    uses_custom_ca_bundle_path = true;
+    BigquerySettings::TryDetectCurlCaBundlePath();
+    return true;
 }
 
 bool BigqueryClient::CheckInvalidJsonError(const google::cloud::Status &status) {

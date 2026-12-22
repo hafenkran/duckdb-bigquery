@@ -36,8 +36,9 @@ inline std::string DetectCAPath() {
         "/usr/local/share/certs/ca-root-nss.crt",
         "/usr/local/etc/openssl/cert.pem" //
     };
+    auto fs = FileSystem::CreateLocal();
     for (const char *path : ca_paths) {
-        if (std::ifstream(path).good()) {
+        if (fs->FileExists(path) && std::ifstream(path).good()) {
             return std::string(path);
         }
     }
@@ -52,8 +53,9 @@ inline std::string DetectCAPath() {
         "/opt/homebrew/etc/openssl/cert.pem",
         "/opt/homebrew/etc/openssl@1.1/cert.pem" //
     };
+    auto fs = FileSystem::CreateLocal();
     for (const char *path : mac_ca_paths) {
-        if (std::ifstream(path).good()) {
+        if (fs->FileExists(path) && std::ifstream(path).good()) {
             return std::string(path);
         }
     }
