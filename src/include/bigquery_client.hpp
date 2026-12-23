@@ -212,7 +212,12 @@ private:
     google::cloud::bigquery::v2::TableSchema GetReadOnlyQuerySchema(const string &query,
                                                                     const vector<Value> &query_parameters,
                                                                     const std::optional<int> &timeout_ms);
-    google::cloud::Options OptionsAPI();
+    struct RestOptions {
+        // CAInMemoryOption borrows the bytes for the lifetime of the REST client.
+        unique_ptr<string> ca_bundle;
+        google::cloud::Options options;
+    };
+    RestOptions OptionsAPI();
     google::cloud::Options OptionsGRPC();
 
     google::cloud::StatusOr<google::cloud::bigquery::v2::Job> GetJobInternal(
@@ -284,7 +289,7 @@ private:
 
     void CheckAuthentication(BigqueryConfig *attachment_config = nullptr);
     void ThrowOnErrorStatus(const google::cloud::Status &status);
-    bool CheckSSLError(const google::cloud::Status &status, const google::cloud::Options *rest_options);
+    bool CheckSSLError(const google::cloud::Status &status, const RestOptions *rest_options);
     bool CheckInvalidJsonError(const google::cloud::Status &status);
 
 private:

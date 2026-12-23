@@ -352,7 +352,10 @@ class ExternalAccessTests(unittest.TestCase):
             denied = service.run_sql(sql, extra_env=extra_env)
             self.assert_denied(denied, service)
 
-            result = service.run_sql(f"SET allowed_paths = [{ca_path}];\n" + sql, extra_env=extra_env)
+            result = service.run_sql(
+                f"SET home_directory = {sql_string(service.temp)};\n" + f"SET allowed_paths = [{ca_path}];\n" + sql,
+                extra_env={"SSL_CERT_FILE": f"~/{service.certificate.name}"},
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('"configured_ca":""', result.stdout)
             self.assertIn('"answer":42', result.stdout)
