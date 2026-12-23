@@ -774,34 +774,22 @@ google::cloud::bigquery::v2::Job BigqueryClient::GetJob(const string &job_id, co
 google::cloud::bigquery::v2::Job BigqueryClient::LoadFile(const BigqueryTableRef &destination_table,
                                                           const string &file_path,
                                                           const BigQueryLoadOptions &options) {
+    if (!context) {
+        throw InternalException("BigQuery loads from local files require an active DuckDB client context");
+    }
     if (!Settings::Get<EnableExternalAccessSetting>(*context)) {
         throw PermissionException("BigQuery loads from local files require external access");
     }
     CheckAuthentication();
 
-    const auto rest_options = OptionsAPI();
-    auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
-
-    auto response = InsertLoadJobInternal(client, destination_table, file_path, options);
-    if (!response.ok()) {
-        ThrowOnErrorStatus(response.status());
-
-        if (CheckSSLError(response.status(), &rest_options)) {
-            return LoadFile(destination_table, file_path, options);
-        }
-
-        throw BinderException("Load job submission failed: " + response.status().message());
+    auto &fs = FileSystem::GetFileSystem(*context);
+    auto absolute_file_path = fs.ExpandPath(file_path);
+    if (!fs.FileExists(absolute_file_path)) {
+        throw IOException("BigQuery load source file not found: %s", absolute_file_path);
     }
 
-    if (!response->has_job_reference()) {
-        throw BinderException("Load job submission succeeded but did not return a job reference");
-    }
-    if (response->has_status() && response->status().state() == "DONE") {
-        ThrowOnJobStatusError(response->status(), "Load job");
-        return *response;
-    }
-    return WaitForJobCompletion(response->job_reference(), options.timeout_ms);
+    const auto request = BuildLoadJobRequest(destination_table, options);
+    return SubmitAndWaitForJob(request, "Load job", options.timeout_ms, absolute_file_path);
 }
 
 google::cloud::bigquery::v2::Job BigqueryClient::LoadUris(const BigqueryTableRef &destination_table,
@@ -821,29 +809,12 @@ google::cloud::bigquery::v2::Job BigqueryClient::LoadUris(const BigqueryTableRef
 
     CheckAuthentication();
 
-    const auto rest_options = OptionsAPI();
-    auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
-
-    auto response = InsertLoadJobFromUrisInternal(client, destination_table, source_uris, options);
-    if (!response.ok()) {
-        ThrowOnErrorStatus(response.status());
-
-        if (CheckSSLError(response.status(), &rest_options)) {
-            return LoadUris(destination_table, source_uris, options);
-        }
-
-        throw BinderException("Load job submission failed: " + response.status().message());
+    auto request = BuildLoadJobRequest(destination_table, options);
+    auto *load_config = request.mutable_job()->mutable_configuration()->mutable_load();
+    for (const auto &source_uri : source_uris) {
+        load_config->add_source_uris(source_uri);
     }
-
-    if (!response->has_job_reference()) {
-        throw BinderException("Load job submission succeeded but did not return a job reference");
-    }
-    if (response->has_status() && response->status().state() == "DONE") {
-        ThrowOnJobStatusError(response->status(), "Load job");
-        return *response;
-    }
-    return WaitForJobCompletion(response->job_reference(), options.timeout_ms);
+    return SubmitAndWaitForJob(request, "Load job", options.timeout_ms);
 }
 
 google::cloud::bigquery::v2::Job BigqueryClient::LoadParquetFile(const BigqueryTableRef &destination_table,
@@ -896,41 +867,13 @@ google::cloud::bigquery::v2::Job BigqueryClient::ExecuteQueryToTable(const strin
 
     CheckAuthentication();
 
-    const auto rest_options = OptionsAPI();
-    auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
-
-    auto request =
+    const auto request =
         BuildQueryJobRequest(query, destination_table, write_disposition, create_disposition, location, labels);
-    auto response = client.InsertJob(request);
-    if (!response.ok()) {
-        ThrowOnErrorStatus(response.status());
-
-        if (CheckSSLError(response.status(), &rest_options)) {
-            return ExecuteQueryToTable(query,
-                                       destination_table,
-                                       write_disposition,
-                                       create_disposition,
-                                       location,
-                                       labels,
-                                       timeout_ms);
-        }
-
-        throw BinderException("Query job submission failed: " + response.status().message());
-    }
-
-    if (!response->has_job_reference()) {
-        throw BinderException("Query job submission succeeded but did not return a job reference");
-    }
-    if (response->has_status() && response->status().state() == "DONE") {
-        ThrowOnJobStatusError(response->status(), "Query job");
-        return *response;
-    }
     // Mirror ExecuteQuery: when the caller didn't pass an explicit per-call timeout,
     // fall back to the session-level bq_query_timeout_ms instead of waiting forever.
     const auto effective_timeout_ms =
         timeout_ms.has_value() ? timeout_ms : std::optional<int>(BigquerySettings::QueryTimeoutMs());
-    return WaitForJobCompletion(response->job_reference(), effective_timeout_ms, "Query job");
+    return SubmitAndWaitForJob(request, "Query job", effective_timeout_ms);
 }
 
 google::cloud::bigquery::v2::Job BigqueryClient::ExtractTableToGcs(const BigqueryTableRef &source_table,
@@ -960,47 +903,16 @@ google::cloud::bigquery::v2::Job BigqueryClient::ExtractTableToGcs(const Bigquer
 
     CheckAuthentication();
 
-    const auto rest_options = OptionsAPI();
-    auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
-        google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
-
-    auto response = InsertExtractJobInternal(client,
-                                             source_table,
-                                             destination_uris,
-                                             destination_format,
-                                             location,
-                                             compression,
-                                             print_header,
-                                             field_delimiter,
-                                             use_avro_logical_types,
-                                             labels);
-    if (!response.ok()) {
-        ThrowOnErrorStatus(response.status());
-
-        if (CheckSSLError(response.status(), &rest_options)) {
-            return ExtractTableToGcs(source_table,
-                                     destination_uris,
-                                     destination_format,
-                                     location,
-                                     compression,
-                                     print_header,
-                                     field_delimiter,
-                                     use_avro_logical_types,
-                                     labels,
-                                     timeout_ms);
-        }
-
-        throw BinderException("Extract job submission failed: " + response.status().message());
-    }
-
-    if (!response->has_job_reference()) {
-        throw BinderException("Extract job submission succeeded but did not return a job reference");
-    }
-    if (response->has_status() && response->status().state() == "DONE") {
-        ThrowOnJobStatusError(response->status(), "Extract job");
-        return *response;
-    }
-    return WaitForJobCompletion(response->job_reference(), timeout_ms, "Extract job");
+    const auto request = BuildExtractJobRequest(source_table,
+                                                destination_uris,
+                                                destination_format,
+                                                location,
+                                                compression,
+                                                print_header,
+                                                field_delimiter,
+                                                use_avro_logical_types,
+                                                labels);
+    return SubmitAndWaitForJob(request, "Extract job", timeout_ms);
 }
 
 google::cloud::bigquery::v2::Job BigqueryClient::LoadDuckDBTable(const string &table_name,
@@ -1463,12 +1375,15 @@ google::cloud::bigquery::v2::QueryResponse BigqueryClient::ExecuteQuery(const st
                                                                         const std::optional<int> &timeout_override_ms) {
     CheckAuthentication();
 
+    const auto request_id = GenerateJobId();
+    const auto start_time = std::chrono::steady_clock::now();
     const auto timeout_ms = timeout_override_ms.value_or(BigquerySettings::QueryTimeoutMs());
     std::optional<std::chrono::steady_clock::time_point> wait_until;
     if (timeout_ms > 0) {
-        wait_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        wait_until = start_time + std::chrono::milliseconds(timeout_ms);
     }
     auto request_timeout_ms = QueryRequestTimeoutMs(timeout_ms);
+    bool retried = false;
 
     while (true) {
         if (context && context->IsInterrupted()) {
@@ -1480,6 +1395,7 @@ google::cloud::bigquery::v2::QueryResponse BigqueryClient::ExecuteQuery(const st
             google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
         auto response = PostQueryJobInternal(client,
                                              query,
+                                             request_id,
                                              location,
                                              dry_run,
                                              query_parameters,
@@ -1488,7 +1404,10 @@ google::cloud::bigquery::v2::QueryResponse BigqueryClient::ExecuteQuery(const st
         if (!response.ok()) {
             ThrowOnErrorStatus(response.status());
 
-            if (CheckSSLError(response.status(), &rest_options)) {
+            // BigQuery deduplicates jobs.query requests with the same request ID for 15 minutes.
+            if (!retried && std::chrono::steady_clock::now() - start_time < std::chrono::minutes(15) &&
+                CheckSSLError(response.status(), &rest_options)) {
+                retried = true;
                 if (wait_until.has_value()) {
                     request_timeout_ms = RemainingWaitTimeMs(wait_until.value());
                     if (request_timeout_ms == 0) {
@@ -1725,6 +1644,7 @@ google::cloud::StatusOr<google::cloud::bigquery::v2::Job> BigqueryClient::GetJob
 google::cloud::StatusOr<google::cloud::bigquery::v2::QueryResponse> BigqueryClient::PostQueryJobInternal(
     google::cloud::bigquerycontrol_v2::JobServiceClient &job_client,
     const string &query,
+    const string &request_id,
     const string &location,
     const bool &dry_run,
     const vector<Value> &query_parameters,
@@ -1741,7 +1661,7 @@ google::cloud::StatusOr<google::cloud::bigquery::v2::QueryResponse> BigqueryClie
 
     auto query_request = google::cloud::bigquery::v2::QueryRequest();
     *query_request.mutable_query() = query;
-    *query_request.mutable_request_id() = GenerateJobId();
+    *query_request.mutable_request_id() = request_id;
     *query_request.mutable_default_dataset() = dataset_ref;
     query_request.mutable_use_legacy_sql()->set_value(false);
     query_request.mutable_format_options()->set_use_int64_timestamp(true);
@@ -1999,61 +1919,41 @@ google::cloud::bigquery::v2::InsertJobRequest BigqueryClient::BuildExtractJobReq
     return request;
 }
 
-google::cloud::StatusOr<google::cloud::bigquery::v2::Job> BigqueryClient::InsertLoadJobInternal(
-    google::cloud::bigquerycontrol_v2::JobServiceClient &job_client,
-    const BigqueryTableRef &destination_table,
-    const string &file_path,
-    const BigQueryLoadOptions &options) {
-    if (!context) {
-        throw InternalException("InsertLoadJobInternal requires an active DuckDB client context");
+google::cloud::bigquery::v2::Job BigqueryClient::SubmitAndWaitForJob(
+    const google::cloud::bigquery::v2::InsertJobRequest &request,
+    const string &operation_name,
+    const std::optional<int> &timeout_ms,
+    const string &upload_file_path) {
+    bool retried = false;
+    while (true) {
+        const auto rest_options = OptionsAPI();
+        auto client = google::cloud::bigquerycontrol_v2::JobServiceClient(
+            google::cloud::bigquerycontrol_v2::MakeJobServiceConnectionRest(rest_options));
+        auto response =
+            upload_file_path.empty() ? client.InsertJob(request) : client.InsertJobUpload(request, upload_file_path);
+        if (!response.ok()) {
+            ThrowOnErrorStatus(response.status());
+            if (!retried && CheckSSLError(response.status(), &rest_options)) {
+                retried = true;
+                continue;
+            }
+            // The SDK maps HTTP 409 to kAborted. Look up a job accepted on the first attempt.
+            if (!retried || response.status().code() != google::cloud::StatusCode::kAborted ||
+                response.status().error_info().reason() != "duplicate") {
+                throw BinderException(operation_name + " submission failed: " + response.status().message());
+            }
+            response = GetJobByReference(request.job().job_reference());
+        }
+
+        if (!response->has_job_reference()) {
+            throw BinderException(operation_name + " submission succeeded but did not return a job reference");
+        }
+        if (response->has_status() && response->status().state() == "DONE") {
+            ThrowOnJobStatusError(response->status(), operation_name);
+            return *response;
+        }
+        return WaitForJobCompletion(response->job_reference(), timeout_ms, operation_name);
     }
-
-    auto &fs = FileSystem::GetFileSystem(*context);
-    auto absolute_file_path = fs.ExpandPath(file_path);
-    if (!fs.FileExists(absolute_file_path)) {
-        throw IOException("BigQuery load source file not found: %s", absolute_file_path);
-    }
-
-    auto request = BuildLoadJobRequest(destination_table, options);
-
-    return job_client.InsertJobUpload(request, absolute_file_path);
-}
-
-google::cloud::StatusOr<google::cloud::bigquery::v2::Job> BigqueryClient::InsertLoadJobFromUrisInternal(
-    google::cloud::bigquerycontrol_v2::JobServiceClient &job_client,
-    const BigqueryTableRef &destination_table,
-    const vector<string> &source_uris,
-    const BigQueryLoadOptions &options) {
-    auto request = BuildLoadJobRequest(destination_table, options);
-    auto *load_config = request.mutable_job()->mutable_configuration()->mutable_load();
-    for (const auto &source_uri : source_uris) {
-        load_config->add_source_uris(source_uri);
-    }
-
-    return job_client.InsertJob(request);
-}
-
-google::cloud::StatusOr<google::cloud::bigquery::v2::Job> BigqueryClient::InsertExtractJobInternal(
-    google::cloud::bigquerycontrol_v2::JobServiceClient &job_client,
-    const BigqueryTableRef &source_table,
-    const vector<string> &destination_uris,
-    const string &destination_format,
-    const string &location,
-    const string &compression,
-    const std::optional<bool> &print_header,
-    const string &field_delimiter,
-    const std::optional<bool> &use_avro_logical_types,
-    const std::map<string, string> &labels) {
-    auto request = BuildExtractJobRequest(source_table,
-                                          destination_uris,
-                                          destination_format,
-                                          location,
-                                          compression,
-                                          print_header,
-                                          field_delimiter,
-                                          use_avro_logical_types,
-                                          labels);
-    return job_client.InsertJob(request);
 }
 
 google::cloud::StatusOr<google::cloud::bigquery::v2::GetQueryResultsResponse> BigqueryClient::GetQueryResultsInternal(

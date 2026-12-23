@@ -223,6 +223,7 @@ private:
     google::cloud::StatusOr<google::cloud::bigquery::v2::QueryResponse> PostQueryJobInternal(
         google::cloud::bigquerycontrol_v2::JobServiceClient &job_client,
         const string &query,
+        const string &request_id,
         const string &location,
         const bool &dry_run,
         const vector<Value> &query_parameters,
@@ -261,30 +262,13 @@ private:
         const string &field_delimiter,
         const std::optional<bool> &use_avro_logical_types,
         const std::map<string, string> &labels);
-    google::cloud::StatusOr<google::cloud::bigquery::v2::Job> InsertLoadJobInternal(
-        google::cloud::bigquerycontrol_v2::JobServiceClient &job_client,
-        const BigqueryTableRef &destination_table,
-        const string &file_path,
-        const BigQueryLoadOptions &options);
-    google::cloud::StatusOr<google::cloud::bigquery::v2::Job> InsertLoadJobFromUrisInternal(
-        google::cloud::bigquerycontrol_v2::JobServiceClient &job_client,
-        const BigqueryTableRef &destination_table,
-        const vector<string> &source_uris,
-        const BigQueryLoadOptions &options);
-    google::cloud::StatusOr<google::cloud::bigquery::v2::Job> InsertExtractJobInternal(
-        google::cloud::bigquerycontrol_v2::JobServiceClient &job_client,
-        const BigqueryTableRef &source_table,
-        const vector<string> &destination_uris,
-        const string &destination_format,
-        const string &location,
-        const string &compression,
-        const std::optional<bool> &print_header,
-        const string &field_delimiter,
-        const std::optional<bool> &use_avro_logical_types,
-        const std::map<string, string> &labels);
+    google::cloud::bigquery::v2::Job SubmitAndWaitForJob(const google::cloud::bigquery::v2::InsertJobRequest &request,
+                                                         const string &operation_name,
+                                                         const std::optional<int> &timeout_ms,
+                                                         const string &upload_file_path = "");
     google::cloud::bigquery::v2::Job WaitForJobCompletion(const google::cloud::bigquery::v2::JobReference &job_ref,
-                                                          const std::optional<int> &timeout_ms = std::nullopt,
-                                                          const string &operation_name = "Load job");
+                                                          const std::optional<int> &timeout_ms,
+                                                          const string &operation_name);
     google::cloud::bigquery::v2::Job GetJobForCompletion(const google::cloud::bigquery::v2::JobReference &job_ref,
                                                          const std::chrono::steady_clock::time_point &wait_until,
                                                          const string &operation_name);

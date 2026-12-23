@@ -197,12 +197,14 @@ class LocalBigQuery(LocalService):
         anonymous_result=None,
         *,
         rest_https=False,
+        post_errors=(),
     ):
         self.statement_type = statement_type
         self.reject_auth = reject_auth
         self.validation_error = validation_error
         self.anonymous_result = anonymous_result
         self.rest_https = rest_https
+        self.post_errors = iter(post_errors)
         self.requests = []
         self.uploads = []
         self.grpc_requests = []
@@ -234,6 +236,11 @@ class LocalBigQuery(LocalService):
                 else:
                     payload = json.loads(body)
                 owner.requests.append(("POST", path, payload))
+                if path.endswith(("/queries", "/jobs")):
+                    error = next(owner.post_errors, None)
+                    if error is not None:
+                        self.respond(*error)
+                        return
                 if path.endswith("/queries"):
                     response = {
                         "jobComplete": True,
@@ -266,6 +273,7 @@ class LocalBigQuery(LocalService):
                 dataset_ref = {"projectId": PROJECT, "datasetId": DATASET}
                 if "/jobs/" in path:
                     payload = owner.job()
+                    payload["jobReference"]["jobId"] = path.rsplit("/", 1)[-1]
                 elif "/queries/" in path:
                     payload = {
                         "jobComplete": True,

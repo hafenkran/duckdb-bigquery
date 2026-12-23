@@ -23,6 +23,9 @@ from mock_bigquery import (
     sql_string,
 )
 
+# The SDK maps HTTP 300 to kUnknown and preserves the message.
+POST_ERROR_WITH_CURL_MESSAGE = ({"error": {"message": "CURL error [77]=mock HTTP error"}}, 300)
+
 
 class SQLLogicTests(unittest.TestCase):
     def test_sqllogic_from_relocated_checkout(self):
@@ -284,6 +287,49 @@ class ExternalAccessTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(service.execution_requests()), 2, service.requests)
+
+    def test_attachment_write_recovers_existing_job_after_ca_retry(self):
+        duplicate = (
+            {
+                "error": {
+                    "message": "Job already exists",
+                    "errors": [{"domain": "global", "reason": "duplicate"}],
+                }
+            },
+            409,
+        )
+        with LocalBigQuery(post_errors=(POST_ERROR_WITH_CURL_MESSAGE, duplicate)) as service:
+            result = service.run_sql(
+                f"SET allowed_paths = [{sql_string(service.certificate)}];\n"
+                + service.attach_sql()
+                + "SET enable_external_access=false; SET lock_configuration=true;\n"
+                + "SELECT success FROM bigquery_execute('guarded', 'SELECT 42 AS answer', "
+                + f"destination_table := '{DATASET}.target', write_disposition := 'WRITE_APPEND');",
+                extra_env={"SSL_CERT_FILE": str(service.certificate)},
+            )
+            submissions = service.execution_requests()
+            self.assertEqual(len(submissions), 2, service.requests)
+            _, path, first = submissions[0]
+            _, _, retry = submissions[1]
+            self.assertEqual(first["jobReference"], retry["jobReference"])
+            job_id = first["jobReference"]["jobId"]
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(("GET", f"{path}/{job_id}", None), service.requests)
+
+    def test_attachment_dml_reuses_query_request_id_after_ca_retry(self):
+        with LocalBigQuery(post_errors=(POST_ERROR_WITH_CURL_MESSAGE,)) as service:
+            result = service.run_sql(
+                f"SET allowed_paths = [{sql_string(service.certificate)}];\n"
+                + service.attach_sql()
+                + "SET enable_external_access=false; SET lock_configuration=true;\n"
+                + "SELECT success FROM bigquery_execute('guarded', "
+                + f"'INSERT INTO {DATASET}.target SELECT 42');",
+                extra_env={"SSL_CERT_FILE": str(service.certificate)},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            submissions = service.execution_requests()
+            self.assertEqual(len(submissions), 2, service.requests)
+            self.assertEqual(submissions[0][2]["requestId"], submissions[1][2]["requestId"])
 
     @requires_missing_curl_ca_bundle
     def test_attachment_ca_fallback_after_curl_error_77(self):
