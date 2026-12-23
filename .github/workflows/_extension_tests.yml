@@ -179,6 +179,8 @@ jobs:
         if: ${{ matrix.duckdb_arch == 'linux_amd64' }}
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/build/${{ inputs.build_type }}/src
+          # The manylinux build's CA bundle is missing on the Ubuntu runner.
+          BQ_TEST_CURL_CA_FALLBACK: "1"
         run: |
           python -m pip install uv
           make test-mock TEST_BUILD_DIR=build/${{ inputs.build_type }}

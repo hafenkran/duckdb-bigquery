@@ -9,7 +9,6 @@ Use run_mock_tests.py --suite write with an existing matching build. This test d
 not build the extension, use real credentials, or contact BigQuery.
 """
 
-import os
 import subprocess
 import unittest
 from urllib.parse import urlparse
@@ -19,7 +18,7 @@ from google.cloud.bigquery_storage_v1 import types
 from mock_bigquery import (
     JSONHandler,
     LocalService,
-    curl_ca_bundle_command,
+    requires_missing_curl_ca_bundle,
     sql_string,
     unary_rpc,
 )
@@ -154,8 +153,8 @@ class StorageWriteCommitTests(unittest.TestCase):
         self.assertIn(SUCCESS_MARKER, result.stdout)
         self.assertRegex(result.stdout, r"(?m)^changes:\s+2\s+total_changes:\s+2$")
 
+    @requires_missing_curl_ca_bundle
     def test_insert_into_cached_table_retries_ca_failure(self):
-        broken_default = curl_ca_bundle_command(os.devnull)
         response = types.BatchCommitWriteStreamsResponse(commit_time={"seconds": 1})
         with LocalStorageWrite(response, rest_https=True) as service:
             sql = (
@@ -167,9 +166,7 @@ class StorageWriteCommitTests(unittest.TestCase):
                 + f"SELECT '{SUCCESS_MARKER}' AS outcome;"
             )
             try:
-                result = service.run_shell(
-                    sql, command_prefix=broken_default, extra_env={"SSL_CERT_FILE": str(service.certificate)}
-                )
+                result = service.run_shell(sql, extra_env={"SSL_CERT_FILE": str(service.certificate)})
             except subprocess.TimeoutExpired as error:
                 raise AssertionError(f"INSERT into cached table timed out: {error.stderr!r}") from None
 

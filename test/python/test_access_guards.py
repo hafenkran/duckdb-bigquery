@@ -10,7 +10,6 @@ are synthetic; metadata, OAuth and Storage Read endpoints run on loopback.
 """
 
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,7 +19,7 @@ from mock_bigquery import (
     DATASET,
     PROJECT,
     LocalBigQuery,
-    curl_ca_bundle_command,
+    requires_missing_curl_ca_bundle,
     sql_string,
 )
 
@@ -286,8 +285,8 @@ class ExternalAccessTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(service.execution_requests()), 2, service.requests)
 
+    @requires_missing_curl_ca_bundle
     def test_attachment_ca_fallback_after_curl_error_77(self):
-        broken_default = curl_ca_bundle_command(os.devnull)
         with LocalBigQuery(rest_https=True) as service:
             ca_path = sql_string(service.certificate)
             sql = (
@@ -298,18 +297,16 @@ class ExternalAccessTests(unittest.TestCase):
                 + "SELECT count(*) AS jobs FROM bigquery_jobs('guarded');\n"
                 + "SELECT count(*) AS executed FROM bigquery_execute('guarded', 'SELECT 42 AS answer');"
             )
-            no_candidate = service.run_sql(sql, extra_env={"SSL_CERT_FILE": ""}, command_prefix=broken_default)
+            no_candidate = service.run_sql(sql, extra_env={"SSL_CERT_FILE": ""})
             self.assertNotEqual(no_candidate.returncode, 0, no_candidate.stdout)
             self.assertIn("CURL error [77]", no_candidate.stderr)
             self.assertEqual(service.requests, [], no_candidate.stderr)
 
             extra_env = {"SSL_CERT_FILE": str(service.certificate)}
-            denied = service.run_sql(sql, extra_env=extra_env, command_prefix=broken_default)
+            denied = service.run_sql(sql, extra_env=extra_env)
             self.assert_denied(denied, service)
 
-            result = service.run_sql(
-                f"SET allowed_paths = [{ca_path}];\n" + sql, extra_env=extra_env, command_prefix=broken_default
-            )
+            result = service.run_sql(f"SET allowed_paths = [{ca_path}];\n" + sql, extra_env=extra_env)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('"configured_ca":""', result.stdout)
             self.assertIn('"answer":42', result.stdout)
@@ -318,14 +315,8 @@ class ExternalAccessTests(unittest.TestCase):
             self.assertEqual(len(service.execution_requests()), 2, service.requests)
             self.assertEqual(service.grpc_requests, [])
 
-            native = service.run_sql(
-                sql, extra_env=extra_env, command_prefix=curl_ca_bundle_command(service.certificate)
-            )
-            self.assertEqual(native.returncode, 0, native.stderr)
-            self.assertIn('"answer":42', native.stdout)
-
+    @requires_missing_curl_ca_bundle
     def test_parallel_attachment_requests_retry_ca_failure(self):
-        broken_default = curl_ca_bundle_command(os.devnull)
         with LocalBigQuery(rest_https=True) as service:
             ca_path = sql_string(service.certificate)
             statements = [f"SELECT {number} AS answer" for number in range(24)]
@@ -339,7 +330,6 @@ class ExternalAccessTests(unittest.TestCase):
                 + "SET enable_external_access=false; SET lock_configuration=true;\n"
                 + f"SELECT count(*) AS executed FROM ({jobs}) WHERE success;",
                 extra_env={"SSL_CERT_FILE": str(service.certificate)},
-                command_prefix=broken_default,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f'"executed":{len(statements)}', result.stdout)

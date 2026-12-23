@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 import ssl
 import subprocess
 import tempfile
@@ -14,7 +13,7 @@ from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest import SkipTest
+from unittest import skipUnless
 from urllib.parse import parse_qs, urlparse
 
 import grpc
@@ -52,13 +51,10 @@ def sql_string(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def curl_ca_bundle_command(bundle):
-    builtin_bundle = os.environ.get("BQ_TEST_CURL_CA_BUNDLE")
-    bwrap = shutil.which("bwrap")
-    if not builtin_bundle or not bwrap:
-        raise SkipTest("Set BQ_TEST_CURL_CA_BUNDLE to the test build's libcurl CA file and install bwrap")
-    target = Path(builtin_bundle).resolve(strict=True)
-    return (bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--ro-bind", str(bundle), str(target), "--")
+requires_missing_curl_ca_bundle = skipUnless(
+    os.environ.get("BQ_TEST_CURL_CA_FALLBACK") == "1",
+    "Set BQ_TEST_CURL_CA_FALLBACK=1 to test a build whose default libcurl CA file is missing",
+)
 
 
 def unary_rpc(request_type, response_type, callback):
@@ -160,9 +156,9 @@ class LocalService:
         env.update(extra or {})
         return env
 
-    def run_shell(self, sql, *, changes=False, extra_env=None, command_prefix=()):
+    def run_shell(self, sql, *, changes=False, extra_env=None):
         return subprocess.run(
-            [*command_prefix, str(BINARIES.shell), "-init", os.devnull, "-unsigned", "-batch", "-json"],
+            [str(BINARIES.shell), "-init", os.devnull, "-unsigned", "-batch", "-json"],
             input=".bail on\n"
             + (".changes on\n" if changes else "")
             + f"LOAD {sql_string(BINARIES.extension)};\n"
@@ -390,9 +386,9 @@ class LocalBigQuery(LocalService):
             options += f", api_endpoint := '{self.endpoint}', grpc_endpoint := '127.0.0.1:{self.grpc_port}'"
         return f"SELECT * FROM bigquery_query('{target}', {sql_string(query)}{options}{extra});"
 
-    def run_sql(self, sql, oauth=False, *, extra_env=None, command_prefix=()):
+    def run_sql(self, sql, oauth=False, *, extra_env=None):
         setup = "SET bq_experimental_use_info_schema=false;\n" + self.secret_sql(oauth) + "\n"
-        return self.run_shell(setup + sql, extra_env=extra_env, command_prefix=command_prefix)
+        return self.run_shell(setup + sql, extra_env=extra_env)
 
     def execution_requests(self):
         return [
