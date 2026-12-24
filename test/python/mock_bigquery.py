@@ -1,22 +1,24 @@
 """Shared loopback servers and DuckDB process helpers for BigQuery tests."""
 
+import json
+import os
+import ssl
+import subprocess
+import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
-import os
 from pathlib import Path
-import subprocess
-import tempfile
-import threading
+from unittest import skipUnless
 from urllib.parse import parse_qs, urlparse
 
 import grpc
-from google.cloud.bigquery_storage_v1 import types
 import pyarrow as pa
+from google.cloud.bigquery_storage_v1 import types
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = "duckdb-access-test"
@@ -49,6 +51,12 @@ def sql_string(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
+requires_missing_curl_ca_bundle = skipUnless(
+    os.environ.get("BQ_TEST_CURL_CA_FALLBACK") == "1",
+    "Set BQ_TEST_CURL_CA_FALLBACK=1 to test a build whose default libcurl CA file is missing",
+)
+
+
 def unary_rpc(request_type, response_type, callback):
     return grpc.unary_unary_rpc_method_handler(
         callback,
@@ -71,6 +79,8 @@ class JSONHandler(BaseHTTPRequestHandler):
 
 
 class LocalService:
+    rest_https = False
+
     def __enter__(self):
         self.resources = ExitStack()
         try:
@@ -95,6 +105,8 @@ class LocalService:
                     "/CN=localhost",
                     "-addext",
                     "subjectAltName=DNS:localhost,IP:127.0.0.1,DNS:bigquerystorage.googleapis.com",
+                    "-addext",
+                    "extendedKeyUsage=serverAuth",
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
@@ -114,6 +126,10 @@ class LocalService:
 
             self.rest = ThreadingHTTPServer(("127.0.0.1", 0), self.http_handler())
             self.resources.callback(self.rest.server_close)
+            if self.rest_https:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.load_cert_chain(self.certificate, private_key)
+                self.rest.socket = context.wrap_socket(self.rest.socket, server_side=True)
             thread = threading.Thread(target=self.rest.serve_forever, daemon=True)
             thread.start()
             self.resources.callback(thread.join)
@@ -128,7 +144,8 @@ class LocalService:
 
     @property
     def endpoint(self):
-        return f"http://127.0.0.1:{self.rest.server_port}"
+        scheme = "https" if self.rest_https else "http"
+        return f"{scheme}://127.0.0.1:{self.rest.server_port}"
 
     def environment(self, extra=None):
         env = dict(os.environ)
@@ -174,11 +191,22 @@ class LocalService:
 
 
 class LocalBigQuery(LocalService):
-    def __init__(self, statement_type="SELECT", reject_auth=False, validation_error=False, anonymous_result=None):
+    def __init__(
+        self,
+        statement_type="SELECT",
+        reject_auth=False,
+        validation_error=False,
+        anonymous_result=None,
+        *,
+        rest_https=False,
+        post_errors=(),
+    ):
         self.statement_type = statement_type
         self.reject_auth = reject_auth
         self.validation_error = validation_error
         self.anonymous_result = anonymous_result
+        self.rest_https = rest_https
+        self.post_errors = iter(post_errors)
         self.requests = []
         self.uploads = []
         self.grpc_requests = []
@@ -210,6 +238,11 @@ class LocalBigQuery(LocalService):
                 else:
                     payload = json.loads(body)
                 owner.requests.append(("POST", path, payload))
+                if path.endswith(("/queries", "/jobs")):
+                    error = next(owner.post_errors, None)
+                    if error is not None:
+                        self.respond(*error)
+                        return
                 if path.endswith("/queries"):
                     response = {
                         "jobComplete": True,
@@ -242,6 +275,7 @@ class LocalBigQuery(LocalService):
                 dataset_ref = {"projectId": PROJECT, "datasetId": DATASET}
                 if "/jobs/" in path:
                     payload = owner.job()
+                    payload["jobReference"]["jobId"] = path.rsplit("/", 1)[-1]
                 elif "/queries/" in path:
                     payload = {
                         "jobComplete": True,
@@ -362,9 +396,9 @@ class LocalBigQuery(LocalService):
             options += f", api_endpoint := '{self.endpoint}', grpc_endpoint := '127.0.0.1:{self.grpc_port}'"
         return f"SELECT * FROM bigquery_query('{target}', {sql_string(query)}{options}{extra});"
 
-    def run_sql(self, sql, oauth=False):
+    def run_sql(self, sql, oauth=False, *, extra_env=None):
         setup = "SET bq_experimental_use_info_schema=false;\n" + self.secret_sql(oauth) + "\n"
-        return self.run_shell(setup + sql)
+        return self.run_shell(setup + sql, extra_env=extra_env)
 
     def execution_requests(self):
         return [

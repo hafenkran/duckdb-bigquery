@@ -10,12 +10,22 @@ are synthetic; metadata, OAuth and Storage Read endpoints run on loopback.
 """
 
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mock_bigquery import DATASET, PROJECT, LocalBigQuery, sql_string
+from mock_bigquery import (
+    DATASET,
+    PROJECT,
+    LocalBigQuery,
+    requires_missing_curl_ca_bundle,
+    sql_string,
+)
+
+# The SDK maps HTTP 300 to kUnknown and preserves the message.
+POST_ERROR_WITH_CURL_MESSAGE = ({"error": {"message": "CURL error [77]=mock HTTP error"}}, 300)
 
 
 class SQLLogicTests(unittest.TestCase):
@@ -278,6 +288,136 @@ class ExternalAccessTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(service.execution_requests()), 2, service.requests)
+
+    @unittest.skipIf(sys.platform in ("darwin", "win32"), "Requires curl with a default CA bundle")
+    def test_attachment_write_recovers_existing_job_after_ca_retry(self):
+        duplicate = (
+            {
+                "error": {
+                    "message": "Job already exists",
+                    "errors": [{"domain": "global", "reason": "duplicate"}],
+                }
+            },
+            409,
+        )
+        with LocalBigQuery(post_errors=(POST_ERROR_WITH_CURL_MESSAGE, duplicate)) as service:
+            result = service.run_sql(
+                f"SET allowed_paths = [{sql_string(service.certificate)}];\n"
+                + service.attach_sql()
+                + "SET enable_external_access=false; SET lock_configuration=true;\n"
+                + "SELECT success FROM bigquery_execute('guarded', 'SELECT 42 AS answer', "
+                + f"destination_table := '{DATASET}.target', write_disposition := 'WRITE_APPEND');",
+                extra_env={"SSL_CERT_FILE": str(service.certificate)},
+            )
+            submissions = service.execution_requests()
+            self.assertEqual(len(submissions), 2, service.requests)
+            _, path, first = submissions[0]
+            _, _, retry = submissions[1]
+            self.assertEqual(first["jobReference"], retry["jobReference"])
+            job_id = first["jobReference"]["jobId"]
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(("GET", f"{path}/{job_id}", None), service.requests)
+
+    @unittest.skipIf(sys.platform in ("darwin", "win32"), "Requires curl with a default CA bundle")
+    def test_attachment_dml_reuses_query_request_id_after_ca_retry(self):
+        with LocalBigQuery(post_errors=(POST_ERROR_WITH_CURL_MESSAGE,)) as service:
+            result = service.run_sql(
+                f"SET allowed_paths = [{sql_string(service.certificate)}];\n"
+                + service.attach_sql()
+                + "SET enable_external_access=false; SET lock_configuration=true;\n"
+                + "SELECT success FROM bigquery_execute('guarded', "
+                + f"'INSERT INTO {DATASET}.target SELECT 42');",
+                extra_env={"SSL_CERT_FILE": str(service.certificate)},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            submissions = service.execution_requests()
+            self.assertEqual(len(submissions), 2, service.requests)
+            self.assertEqual(submissions[0][2]["requestId"], submissions[1][2]["requestId"])
+
+    @requires_missing_curl_ca_bundle
+    def test_attachment_ca_fallback_after_curl_error_77(self):
+        with LocalBigQuery(rest_https=True) as service:
+            ca_path = sql_string(service.certificate)
+            sql = (
+                service.attach_sql()
+                + "SET enable_external_access=false; SET lock_configuration=true;\n"
+                + "SELECT current_setting('bq_curl_ca_bundle_path') AS configured_ca;\n"
+                + service.query_sql()
+                + "SELECT count(*) AS jobs FROM bigquery_jobs('guarded');\n"
+                + "SELECT count(*) AS executed FROM bigquery_execute('guarded', 'SELECT 42 AS answer');"
+            )
+            no_candidate = service.run_sql(sql, extra_env={"SSL_CERT_FILE": ""})
+            self.assertNotEqual(no_candidate.returncode, 0, no_candidate.stdout)
+            self.assertIn("CURL error [77]", no_candidate.stderr)
+            self.assertEqual(service.requests, [], no_candidate.stderr)
+
+            extra_env = {"SSL_CERT_FILE": str(service.certificate)}
+            denied = service.run_sql(sql, extra_env=extra_env)
+            self.assert_denied(denied, service)
+
+            result = service.run_sql(
+                f"SET home_directory = {sql_string(service.temp)};\n" + f"SET allowed_paths = [{ca_path}];\n" + sql,
+                extra_env={"SSL_CERT_FILE": f"~/{service.certificate.name}"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('"configured_ca":""', result.stdout)
+            self.assertIn('"answer":42', result.stdout)
+            self.assertIn('"jobs":0', result.stdout)
+            self.assertIn('"executed":1', result.stdout)
+            self.assertEqual(len(service.execution_requests()), 2, service.requests)
+            self.assertEqual(service.grpc_requests, [])
+
+    @requires_missing_curl_ca_bundle
+    def test_parallel_attachment_requests_retry_ca_failure(self):
+        with LocalBigQuery(rest_https=True) as service:
+            ca_path = sql_string(service.certificate)
+            statements = [f"SELECT {number} AS answer" for number in range(24)]
+            jobs = " UNION ALL ".join(
+                f"SELECT success FROM bigquery_execute('guarded', {sql_string(statement)})" for statement in statements
+            )
+            result = service.run_sql(
+                "SET threads=8; SET preserve_insertion_order=false;\n"
+                + f"SET allowed_paths = [{ca_path}];\n"
+                + service.attach_sql()
+                + "SET enable_external_access=false; SET lock_configuration=true;\n"
+                + f"SELECT count(*) AS executed FROM ({jobs}) WHERE success;",
+                extra_env={"SSL_CERT_FILE": str(service.certificate)},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f'"executed":{len(statements)}', result.stdout)
+            self.assertCountEqual([payload["query"] for _, _, payload in service.execution_requests()], statements)
+
+    def test_attachment_ca_explicit_path_takes_precedence_and_requires_permission(self):
+        with LocalBigQuery(rest_https=True) as service:
+            ca_path = sql_string(service.certificate)
+            sql = (
+                f"SET bq_curl_ca_bundle_path = {ca_path};\n"
+                + service.attach_sql()
+                + "SET enable_external_access=false; SET lock_configuration=true;\n"
+                + service.query_sql()
+            )
+            extra_env = {"SSL_CERT_FILE": str(service.certificate)}
+            denied = service.run_sql(sql, extra_env=extra_env)
+            self.assert_denied(denied, service)
+
+            allowed = service.run_sql(f"SET allowed_paths = [{ca_path}];\n" + sql, extra_env=extra_env)
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+            self.assertIn('"answer":42', allowed.stdout)
+            self.assertEqual(len(service.execution_requests()), 1, service.requests)
+
+    def test_attachment_ca_bundle_rejects_untrusted_server(self):
+        with LocalBigQuery(rest_https=True) as service, LocalBigQuery() as other:
+            ca_path = sql_string(other.certificate)
+            result = service.run_sql(
+                f"SET allowed_paths = [{ca_path}]; SET bq_curl_ca_bundle_path = {ca_path};\n"
+                + service.attach_sql()
+                + "SET enable_external_access=false; SET lock_configuration=true;\n"
+                + service.query_sql(),
+                extra_env={"SSL_CERT_FILE": str(service.certificate)},
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("CURL error [60]", result.stderr)
+            self.assertEqual(service.requests, [])
 
     def test_prepared_scan_rechecks_external_access(self):
         with LocalBigQuery() as service:
