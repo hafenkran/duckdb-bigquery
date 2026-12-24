@@ -105,6 +105,8 @@ class LocalService:
                     "/CN=localhost",
                     "-addext",
                     "subjectAltName=DNS:localhost,IP:127.0.0.1,DNS:bigquerystorage.googleapis.com",
+                    "-addext",
+                    "extendedKeyUsage=serverAuth",
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,

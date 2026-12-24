@@ -10,7 +10,7 @@ are synthetic; metadata, OAuth and Storage Read endpoints run on loopback.
 """
 
 import json
-import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -289,7 +289,7 @@ class ExternalAccessTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(service.execution_requests()), 2, service.requests)
 
-    @unittest.skipIf(os.name == "nt", "Automatic CA path detection is unavailable on Windows")
+    @unittest.skipIf(sys.platform in ("darwin", "win32"), "Requires curl with a default CA bundle")
     def test_attachment_write_recovers_existing_job_after_ca_retry(self):
         duplicate = (
             {
@@ -318,7 +318,7 @@ class ExternalAccessTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(("GET", f"{path}/{job_id}", None), service.requests)
 
-    @unittest.skipIf(os.name == "nt", "Automatic CA path detection is unavailable on Windows")
+    @unittest.skipIf(sys.platform in ("darwin", "win32"), "Requires curl with a default CA bundle")
     def test_attachment_dml_reuses_query_request_id_after_ca_retry(self):
         with LocalBigQuery(post_errors=(POST_ERROR_WITH_CURL_MESSAGE,)) as service:
             result = service.run_sql(

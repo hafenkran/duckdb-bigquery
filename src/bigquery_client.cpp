@@ -2280,6 +2280,10 @@ bool BigqueryClient::CheckSSLError(const google::cloud::Status &status, const Re
         status.message().find("CURL error [77]=") == string::npos) {
         return false;
     }
+    const auto *curl_info = curl_version_info(CURLVERSION_NOW);
+    if (curl_info->age < CURLVERSION_SEVENTH || !curl_info->cainfo || !*curl_info->cainfo) {
+        return false;
+    }
     if (auto attachment = GetRestrictedAttachment()) {
         // Another request may have selected the fallback while this one was in flight.
         if (!rest_options || rest_options->ca_bundle ||
