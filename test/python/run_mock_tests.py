@@ -12,6 +12,7 @@ import unittest
 from mock_bigquery import BINARIES
 import test_access_guards
 import test_ddl_idempotence
+import test_limit
 import test_load_materialization
 import test_query_dry_run
 import test_rest_timestamps
@@ -30,6 +31,7 @@ SUITES = {
         test_access_guards.ReadOnlyTests,
     ),
     "ddl": (test_ddl_idempotence.DDLIdempotenceTests,),
+    "limit": (test_limit.LimitTests,),
     "load": (test_load_materialization.LoadMaterializationTests,),
     "write": (test_storage_write_commit.StorageWriteCommitTests,),
     "rest": (
