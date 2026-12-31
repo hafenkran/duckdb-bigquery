@@ -90,6 +90,7 @@ make test-mock TEST_ARGS=--list
 | `access` | Access SQLLogicTests and additional shell checks for authentication, prepared statements and read-only validation | Test runner, shell, extension |
 | `ddl` | Schema/table idempotence and CTAS SQLLogicTests | Test runner |
 | `ctas` | CTAS values, nested types, NULLs and multiple chunks | Test runner |
+| `schema` | Schema drift between binding and execution in Storage Read and REST | Shell, extension |
 | `write` | Storage Write commit confirmations and error responses | Shell, extension |
 
 The launcher fails when required binaries are missing or no tests match the

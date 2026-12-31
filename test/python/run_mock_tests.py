@@ -14,6 +14,7 @@ import test_access_guards
 import test_ddl_idempotence
 import test_load_materialization
 import test_query_dry_run
+import test_result_schema
 import test_rest_timestamps
 import test_sdk_patches
 import test_storage_write_commit
@@ -36,6 +37,7 @@ SUITES = {
         test_rest_timestamps.RestTimestampTests,
         test_query_dry_run.QueryDryRunTests,
     ),
+    "schema": (test_result_schema.ResultSchemaTests,),
     "sdk-patches": (test_sdk_patches.SDKPatchTests,),
 }
 
