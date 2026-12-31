@@ -28,6 +28,7 @@ struct BigqueryQueryRestBindData : public TableFunctionData {
 
     vector<string> names;
     vector<LogicalType> types;
+    std::optional<google::cloud::bigquery::v2::TableSchema> result_schema;
     idx_t estimated_row_count = 1;
 };
 

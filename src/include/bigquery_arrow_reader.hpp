@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/function/table/arrow.hpp"
 
 #include <arrow/api.h>
@@ -19,6 +20,15 @@ namespace duckdb {
 namespace bigquery {
 
 struct BigqueryArrowReader;
+
+class BigqueryReadSessionException : public BinderException {
+public:
+    explicit BigqueryReadSessionException(const google::cloud::Status &status)
+        : BinderException("Error while creating read session: " + status.message()), status_code(status.code()) {
+    }
+
+    const google::cloud::StatusCode status_code;
+};
 
 class BigqueryStreamFactory : public ArrowScanFactory {
 public:

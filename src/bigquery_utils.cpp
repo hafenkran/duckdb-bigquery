@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <arrow/api.h>
+#include <arrow/c/bridge.h>
 #include <charconv>
 #include <iostream>
 #include <limits>
@@ -441,60 +442,37 @@ std::shared_ptr<arrow::Schema> BigqueryUtils::BuildArrowSchema(const ColumnList 
     return arrow::schema(std::move(fields));
 }
 
-void BigqueryUtils::PopulateAndMapArrowTableTypes(ClientContext &context,
-                                                  ArrowTableSchema &arrow_table,
-                                                  ArrowSchemaWrapper &schema_root,
-                                                  vector<Identifier> &names,
-                                                  vector<LogicalType> &return_types,
-                                                  vector<LogicalType> &mapped_bq_types,
-                                                  const ColumnList *source_columns) {
-    ArrowTableFunction::PopulateArrowTableSchema(context, arrow_table, schema_root.arrow_schema);
-
+void BigqueryUtils::GetArrowResultColumns(ClientContext &context,
+                                          const ColumnList &source_columns,
+                                          vector<Identifier> &names,
+                                          vector<LogicalType> &return_types) {
+    ArrowSchemaWrapper schema;
+    auto status = arrow::ExportSchema(*BuildArrowSchema(source_columns), &schema.arrow_schema);
+    if (!status.ok()) {
+        throw BinderException("Arrow schema export failed: " + status.ToString());
+    }
+    ArrowTableSchema arrow_table;
+    ArrowTableFunction::PopulateArrowTableSchema(context, arrow_table, schema.arrow_schema);
     names = ToIdentifiers(arrow_table.GetNames());
     return_types = arrow_table.GetTypes();
     if (return_types.empty()) {
         throw BinderException("BigQuery table has no columns");
     }
 
-    if (source_columns) {
-        if (source_columns->LogicalColumnCount() != return_types.size()) {
-            throw InternalException("Alias propagation: column count mismatch (%llu vs %llu)",
-                                    (unsigned long long)source_columns->LogicalColumnCount(),
-                                    (unsigned long long)return_types.size());
+    idx_t idx = 0;
+    for (const auto &col : source_columns.Logical()) {
+        const auto &src_type = col.GetType();
+        auto &return_type = return_types[idx++];
+        // Preserve GEOMETRY types from source_columns, as Arrow schema stores them as VARCHAR
+        // For other types, keep the Arrow schema types (they are correct)
+        if (src_type.id() == LogicalTypeId::GEOMETRY) {
+            return_type = src_type;
         }
-        idx_t idx = 0;
-        for (auto &col : source_columns->Logical()) {
-            const LogicalType &src_type = col.GetType();
-            // Preserve GEOMETRY types from source_columns, as Arrow schema stores them as VARCHAR
-            // For other types, keep the Arrow schema types (they are correct)
-            if (src_type.id() == LogicalTypeId::GEOMETRY) {
-                return_types[idx] = src_type;
-            }
-            // Propagate aliases for all types
-            if (src_type.HasAlias() && !src_type.GetAlias().empty()) {
-                if (!return_types[idx].HasAlias() || return_types[idx].GetAlias().empty()) {
-                    return_types[idx] = return_types[idx].WithAlias(src_type.GetAlias());
-                }
-            }
-            idx++;
+        // Propagate aliases for all types
+        if (src_type.HasAlias() && !src_type.GetAlias().empty() &&
+            (!return_type.HasAlias() || return_type.GetAlias().empty())) {
+            return_type = return_type.WithAlias(src_type.GetAlias());
         }
-    }
-
-    bool requires_cast = false;
-    mapped_bq_types.clear();
-    mapped_bq_types.reserve(return_types.size());
-    for (idx_t i = 0; i < return_types.size(); i++) {
-        // Map logical DuckDB types to their physical BigQuery Arrow representation.
-        // For GEOMETRY this produces VARCHAR alias GEOGRAPHY, so read-time cast can
-        // convert WKT payloads back to native GEOMETRY.
-        auto bq_type = BigqueryUtils::CastToBigqueryType(return_types[i]);
-        if (bq_type != return_types[i]) {
-            requires_cast = true;
-        }
-        mapped_bq_types.push_back(bq_type);
-    }
-    if (!requires_cast) {
-        mapped_bq_types.clear(); // signal no cast path needed
     }
 }
 
@@ -999,6 +977,25 @@ string BigqueryUtils::Base64Decode(const string &encoded) {
     return decoded;
 }
 
+static const google::protobuf::Value &RequireRestField(const google::protobuf::Struct &record, const char *key) {
+    auto field = record.fields().find(key);
+    if (field == record.fields().end()) {
+        throw InvalidInputException("BigQuery REST row is missing '%s'", key);
+    }
+    return field->second;
+}
+
+static const google::protobuf::ListValue &RequireRestFields(const google::protobuf::Struct &record,
+                                                            idx_t expected_count) {
+    const auto &fields = RequireRestField(record, "f");
+    if (fields.kind_case() != google::protobuf::Value::kListValue ||
+        static_cast<idx_t>(fields.list_value().values_size()) != expected_count) {
+        throw InvalidInputException("BigQuery REST row has an invalid field list, expected %llu fields",
+                                    expected_count);
+    }
+    return fields.list_value();
+}
+
 Value BigqueryUtils::RestValueToValue(const google::protobuf::Value &val, const LogicalType &type) {
     if (val.kind_case() == google::protobuf::Value::kNullValue) {
         return Value(type);
@@ -1008,11 +1005,10 @@ Value BigqueryUtils::RestValueToValue(const google::protobuf::Value &val, const 
     case LogicalTypeId::STRUCT: {
         // BigQuery REST: {"f": [{"v": val1}, {"v": val2}, ...]}
         auto &child_types = StructType::GetChildTypes(type);
-        auto &struct_fields = val.struct_value().fields();
-        auto &field_list = struct_fields.at("f").list_value().values();
+        const auto &fields = RequireRestFields(val.struct_value(), child_types.size());
         child_list_t<Value> children;
         for (idx_t i = 0; i < child_types.size(); i++) {
-            auto &field_val = field_list[static_cast<int>(i)].struct_value().fields().at("v");
+            auto &field_val = RequireRestField(fields.values(static_cast<int>(i)).struct_value(), "v");
             children.emplace_back(child_types[i].first, RestValueToValue(field_val, child_types[i].second));
         }
         return Value::STRUCT(std::move(children));
@@ -1020,10 +1016,13 @@ Value BigqueryUtils::RestValueToValue(const google::protobuf::Value &val, const 
     case LogicalTypeId::LIST: {
         // BigQuery REST: array elements as a list of {"v": elem} structs
         auto &child_type = ListType::GetChildType(type);
+        if (val.kind_case() != google::protobuf::Value::kListValue) {
+            throw InvalidInputException("BigQuery REST array value is missing its element list");
+        }
         auto &list_values = val.list_value().values();
         vector<Value> children;
         for (int i = 0; i < list_values.size(); i++) {
-            auto &elem = list_values[i].struct_value().fields().at("v");
+            auto &elem = RequireRestField(list_values[i].struct_value(), "v");
             children.emplace_back(RestValueToValue(elem, child_type));
         }
         return Value::LIST(child_type, std::move(children));
@@ -1088,18 +1087,31 @@ void BigqueryUtils::FillChunkFromRestRows(const google::protobuf::RepeatedPtrFie
                                           idx_t start_row,
                                           idx_t count,
                                           const vector<LogicalType> &types,
-                                          DataChunk &output) {
+                                          DataChunk &output,
+                                          const vector<idx_t> &positions,
+                                          const vector<LogicalType> &source_types) {
 
     idx_t actual_count = MinValue<idx_t>(count, static_cast<idx_t>(rows.size()) - start_row);
     output.SetChildCardinality(actual_count);
     for (idx_t row_idx = 0; row_idx < actual_count; row_idx++) {
         auto &row = rows[static_cast<int>(start_row + row_idx)];
-        const auto &fields = row.fields();
-        const auto &field_list = fields.at("f").list_value().values();
+        const auto &fields = RequireRestFields(row, source_types.empty() ? types.size() : source_types.size());
 
         for (idx_t col_idx = 0; col_idx < types.size(); col_idx++) {
-            const auto &field_val = field_list[static_cast<int>(col_idx)].struct_value().fields().at("v");
-            auto value = RestValueToValue(field_val, types[col_idx]);
+            auto position = positions.empty() ? col_idx : positions[col_idx];
+            const auto &field_val = RequireRestField(fields.values(static_cast<int>(position)).struct_value(), "v");
+            const auto &source_type = source_types.empty() ? types[col_idx] : source_types[position];
+            auto value = RestValueToValue(field_val, source_type);
+            if (source_type != types[col_idx]) {
+                auto converted = value.DefaultCastAs(types[col_idx]);
+                if (source_type.id() == LogicalTypeId::DECIMAL && types[col_idx].id() == LogicalTypeId::DECIMAL &&
+                    !Value::NotDistinctFrom(value, converted.DefaultCastAs(source_type))) {
+                    throw ConversionException("BigQuery REST decimal value would lose precision converting %s to %s",
+                                              source_type.ToString(),
+                                              types[col_idx].ToString());
+                }
+                value = std::move(converted);
+            }
             output.data[col_idx].SetValue(row_idx, value);
         }
     }

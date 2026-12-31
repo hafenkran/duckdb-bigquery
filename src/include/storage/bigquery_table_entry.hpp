@@ -5,6 +5,8 @@
 
 #include "bigquery_utils.hpp"
 
+#include <atomic>
+
 namespace duckdb {
 namespace bigquery {
 
@@ -38,6 +40,7 @@ struct BigqueryTableInfo {
 class BigqueryTableEntry : public TableCatalogEntry {
 private:
     ColumnList columns;
+    std::atomic<bool> schema_stale{false};
 
 public:
     BigqueryTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info);
@@ -46,6 +49,14 @@ public:
 public:
     const ColumnList &GetColumns() const override {
         return columns;
+    }
+
+    void MarkSchemaStale() {
+        schema_stale = true;
+    }
+
+    bool SchemaIsStale() const {
+        return schema_stale;
     }
 
     unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, column_t column_id) override;

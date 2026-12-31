@@ -33,6 +33,10 @@ optional_ptr<CatalogEntry> BigqueryTransaction::ReferenceEntry(shared_ptr<Catalo
     return ref;
 }
 
+shared_ptr<CatalogEntry> BigqueryTransaction::GetEntryReference(CatalogEntry &entry) const {
+    return catalog_entries.at(entry);
+}
+
 BigqueryTransaction &BigqueryTransaction::Get(ClientContext &context, Catalog &catalog) {
     return Transaction::Get(context, catalog).Cast<BigqueryTransaction>();
 }

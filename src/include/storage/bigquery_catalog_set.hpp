@@ -31,10 +31,13 @@ protected:
     virtual bool SupportReload() const {
         return false;
     }
+    virtual bool NeedsReload(const CatalogEntry &) const {
+        return false;
+    }
     virtual optional_ptr<CatalogEntry> ReloadEntry(ClientContext &context,
                                                    BigqueryTransaction &transaction,
                                                    const string &name);
-    void EraseEntryInternal(const string &name);
+    void EraseEntryInternal(const string &name, bool stale_only = false);
 
     Catalog &catalog;
 

@@ -17,15 +17,7 @@
 #include "storage/bigquery_table_entry.hpp"
 #include "storage/bigquery_transaction.hpp"
 
-#include <arrow/c/bridge.h>
-#include <arrow/util/iterator.h>
-#include <unordered_map>
-
 namespace duckdb {
-
-unique_ptr<ArrowArrayStreamWrapper> ProduceArrowScan(const ArrowScanFunctionData &function,
-                                                     const vector<column_t> &column_ids,
-                                                     TableFilterSet *filters);
 
 namespace bigquery {
 
@@ -111,41 +103,173 @@ unique_ptr<FunctionData> BigqueryScanFunction::BigqueryScanBind(ClientContext &c
     vector<unique_ptr<Constraint>> constraints;
     bind_data->bq_client->GetTableInfo(table_ref.dataset_id, table_ref.table_id, columns, constraints);
 
-    auto arrow_schema_ptr = BigqueryUtils::BuildArrowSchema(columns);
-    auto status = arrow::ExportSchema(*std::move(arrow_schema_ptr), &bind_data->schema_root.arrow_schema);
-    if (!status.ok()) {
-        throw BinderException("Arrow schema export failed: " + status.ToString());
-    }
-
-    vector<LogicalType> mapped_bq_types;
-    BigqueryUtils::PopulateAndMapArrowTableTypes(context,
-                                                 bind_data->arrow_table,
-                                                 bind_data->schema_root,
-                                                 names,
-                                                 return_types,
-                                                 mapped_bq_types,
-                                                 &columns);
-
+    BigqueryUtils::GetArrowResultColumns(context, columns, names, return_types);
     bind_data->names = BigqueryUtils::ToStrings(names);
     bind_data->all_types = return_types;
-    if (!mapped_bq_types.empty()) {
-        bind_data->mapped_bq_types = std::move(mapped_bq_types);
-        bind_data->requires_cast = true;
-    } else {
-        bind_data->requires_cast = false;
-    }
 
     return std::move(bind_data);
 }
 
+static void CheckArrowType(const LogicalType &expected, const LogicalType &actual, const string &path) {
+    if (expected.id() != actual.id()) {
+        throw InvalidInputException("BigQuery schema mismatch for %s: expected %s, got %s",
+                                    path,
+                                    expected.ToString(),
+                                    actual.ToString());
+    }
+    switch (expected.id()) {
+    case LogicalTypeId::DECIMAL:
+        if (DecimalType::GetWidth(expected) != DecimalType::GetWidth(actual) ||
+            DecimalType::GetScale(expected) != DecimalType::GetScale(actual)) {
+            throw InvalidInputException("BigQuery schema mismatch for %s: expected %s, got %s",
+                                        path,
+                                        expected.ToString(),
+                                        actual.ToString());
+        }
+        break;
+    case LogicalTypeId::LIST:
+        CheckArrowType(ListType::GetChildType(expected), ListType::GetChildType(actual), path + "[]");
+        break;
+    case LogicalTypeId::STRUCT: {
+        const auto &expected_fields = StructType::GetChildTypes(expected);
+        const auto &actual_fields = StructType::GetChildTypes(actual);
+        identifier_map_t<const LogicalType *> actual_types;
+        for (const auto &field : actual_fields) {
+            if (!actual_types.emplace(field.first, &field.second).second) {
+                throw InvalidInputException("BigQuery schema mismatch for %s.%s: ambiguous Arrow field",
+                                            path,
+                                            field.first.GetIdentifierName());
+            }
+        }
+        for (const auto &field : expected_fields) {
+            auto match = actual_types.find(field.first);
+            auto child_path = path + "." + field.first.GetIdentifierName();
+            if (match == actual_types.end()) {
+                throw InvalidInputException("BigQuery schema mismatch for %s: expected %s, got no matching field",
+                                            child_path,
+                                            field.second.ToString());
+            }
+            CheckArrowType(field.second, *match->second, child_path);
+            actual_types.erase(match);
+        }
+        if (!actual_types.empty()) {
+            throw InvalidInputException("BigQuery schema mismatch for %s: expected %s, got %s",
+                                        path,
+                                        expected.ToString(),
+                                        actual.ToString());
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void BindArrowOutput(ClientContext &context,
+                            const TableFunctionInitInput &input,
+                            const BigqueryScanBindData &bind_data,
+                            BigqueryScanGlobalState &state) {
+    ArrowSchemaWrapper schema;
+    state.factory->GetSchema(schema.arrow_schema);
+    case_insensitive_map_t<idx_t> field_positions;
+    for (idx_t index = 0; index < static_cast<idx_t>(schema.arrow_schema.n_children); index++) {
+        const auto &field = *schema.arrow_schema.children[index];
+        auto inserted = field_positions.emplace(field.name, index);
+        if (!inserted.second) {
+            inserted.first->second = DConstants::INVALID_INDEX;
+        }
+    }
+
+    vector<column_t> physical_columns;
+    physical_columns.reserve(input.column_ids.size());
+    for (column_t column : input.column_ids) {
+        if (column == COLUMN_IDENTIFIER_ROW_ID || column == COLUMN_IDENTIFIER_EMPTY) {
+            physical_columns.push_back(COLUMN_IDENTIFIER_ROW_ID);
+            continue;
+        }
+        const auto &name = bind_data.names[column];
+        // Map logical DuckDB types to their physical BigQuery Arrow representation.
+        // For GEOMETRY this produces VARCHAR alias GEOGRAPHY, so read-time cast can
+        // convert WKT payloads back to native GEOMETRY.
+        const auto expected = BigqueryUtils::CastToBigqueryType(bind_data.all_types[column]);
+        auto path = bind_data.TableString() + "." + name;
+        auto found = field_positions.find(name);
+        if (found == field_positions.end()) {
+            throw InvalidInputException("BigQuery schema mismatch for %s: expected %s, got no matching field",
+                                        path,
+                                        expected.ToString());
+        }
+        auto physical_index = found->second;
+        if (physical_index == DConstants::INVALID_INDEX) {
+            throw InvalidInputException("BigQuery schema mismatch for %s: expected %s, got ambiguous Arrow fields",
+                                        path,
+                                        expected.ToString());
+        }
+        if (!state.arrow_table.GetColumns().count(physical_index)) {
+            auto &field = *schema.arrow_schema.children[physical_index];
+            shared_ptr<ArrowType> arrow_type;
+            try {
+                arrow_type = ArrowType::GetArrowLogicalType(context, field);
+                arrow_type->ThrowIfInvalid();
+            } catch (const Exception &) {
+                throw InvalidInputException(
+                    "BigQuery schema mismatch for %s: expected %s, got unsupported Arrow format %s",
+                    path,
+                    expected.ToString(),
+                    field.format);
+            }
+            state.arrow_table.AddColumn(physical_index, std::move(arrow_type), name);
+        }
+        CheckArrowType(expected, state.arrow_table.GetTypes()[physical_index], path);
+        physical_columns.push_back(physical_index);
+    }
+
+    const auto output_count = input.projection_ids.empty() ? physical_columns.size() : input.projection_ids.size();
+    state.output_columns.reserve(output_count);
+    state.scanned_types.reserve(output_count);
+    for (idx_t i = 0; i < output_count; i++) {
+        const auto projected = input.projection_ids.empty() ? i : input.projection_ids[i];
+        const auto physical_index = physical_columns[projected];
+        state.output_columns.push_back(physical_index);
+        if (physical_index == COLUMN_IDENTIFIER_ROW_ID) {
+            state.scanned_types.push_back(LogicalType::BIGINT);
+            continue;
+        }
+        const auto &actual = state.arrow_table.GetTypes()[physical_index];
+        state.scanned_types.push_back(actual);
+        state.requires_cast |= actual != bind_data.all_types[input.column_ids[projected]];
+    }
+}
+
+static void CheckCatalogSchemaAfterReadSessionError(const BigqueryScanBindData &bind_data) {
+    auto &table = bind_data.bq_table_entry->Cast<BigqueryTableEntry>();
+    try {
+        ColumnList current_columns(true);
+        vector<unique_ptr<Constraint>> constraints;
+        const auto &cached_columns = table.GetColumns();
+        if (!bind_data.bq_client->TryGetTableInfo(bind_data.table_ref.dataset_id,
+                                                  bind_data.table_ref.table_id,
+                                                  current_columns,
+                                                  constraints) ||
+            current_columns.GetColumnNames() != cached_columns.GetColumnNames() ||
+            current_columns.GetColumnTypes() != cached_columns.GetColumnTypes()) {
+            table.MarkSchemaStale();
+        }
+    } catch (const InterruptException &) {
+        throw;
+    } catch (const Exception &) {
+        // Preserve the ReadSession error if the metadata check also fails.
+    }
+}
+
 unique_ptr<GlobalTableFunctionState> BigqueryScanFunction::BigqueryScanInitGlobalState(ClientContext &context,
                                                                                        TableFunctionInitInput &input) {
-    auto &bind_data = input.bind_data->CastNoConst<BigqueryScanBindData>();
+    const auto &bind_data = input.bind_data->Cast<BigqueryScanBindData>();
 
     vector<string> selected_fields;
     selected_fields.reserve(input.column_ids.size());
     for (auto col_id : input.column_ids) {
-        if (col_id == COLUMN_IDENTIFIER_ROW_ID || col_id < 0) {
+        if (col_id == COLUMN_IDENTIFIER_ROW_ID || col_id == COLUMN_IDENTIFIER_EMPTY) {
             continue;
         }
         selected_fields.emplace_back(bind_data.names[col_id]);
@@ -158,7 +282,7 @@ unique_ptr<GlobalTableFunctionState> BigqueryScanFunction::BigqueryScanInitGloba
                 throw InternalException("BigQuery filter column index out of range");
             }
             column_t logical_col = input.column_ids[filter_idx];
-            if (logical_col == COLUMN_IDENTIFIER_ROW_ID || logical_col < 0) {
+            if (logical_col == COLUMN_IDENTIFIER_ROW_ID || logical_col == COLUMN_IDENTIFIER_EMPTY) {
                 throw InvalidInputException("ROWID cannot be referenced in a WHERE clause for BigQuery tables");
             }
             if (static_cast<idx_t>(logical_col) >= bind_data.names.size()) {
@@ -173,99 +297,34 @@ unique_ptr<GlobalTableFunctionState> BigqueryScanFunction::BigqueryScanInitGloba
     }
 
     idx_t max_read_streams = BigquerySettings::GetMaxReadStreams(context);
-    auto bq_arrow_reader =
-        bind_data.bq_client->CreateArrowReader(bind_data.table_ref, max_read_streams, selected_fields, filter_string);
-
-    bind_data.factory = make_shared_ptr<BigqueryStreamFactory>(bq_arrow_reader);
+    shared_ptr<BigqueryArrowReader> bq_arrow_reader;
+    try {
+        bq_arrow_reader = bind_data.bq_client->CreateArrowReader(bind_data.table_ref,
+                                                                 max_read_streams,
+                                                                 selected_fields,
+                                                                 filter_string);
+    } catch (const BigqueryReadSessionException &error) {
+        if (bind_data.bq_table_entry && (error.status_code == google::cloud::StatusCode::kInvalidArgument ||
+                                         error.status_code == google::cloud::StatusCode::kNotFound)) {
+            CheckCatalogSchemaAfterReadSessionError(bind_data);
+        }
+        throw;
+    }
 
     auto gstate = make_uniq<BigqueryScanGlobalState>();
+    gstate->factory = make_shared_ptr<BigqueryStreamFactory>(bq_arrow_reader);
     const idx_t requested_read_streams = MaxValue<idx_t>(1, max_read_streams);
     const idx_t actual_read_streams = MaxValue<idx_t>(1, bq_arrow_reader->GetStreamCount());
     gstate->max_threads = MinValue<idx_t>(requested_read_streams, actual_read_streams);
-    bind_data.estimated_row_count = bq_arrow_reader->GetEstimatedRowCount();
+    gstate->estimated_row_count = MaxValue<int64_t>(0, bq_arrow_reader->GetEstimatedRowCount());
 
-    auto arrow_schema = bq_arrow_reader->GetSchema();
-    const idx_t phys_col_count = arrow_schema->num_fields();
-
-    unordered_map<string, column_t> name_to_bq_physical;
-    name_to_bq_physical.reserve(bind_data.names.size());
-    for (idx_t i = 0; i < bind_data.names.size(); ++i) {
-        name_to_bq_physical.emplace(bind_data.names[i], i);
-    }
-
-    gstate->scanned_types.clear();
-    gstate->scanned_types.reserve(phys_col_count);
-    for (idx_t phys_idx = 0; phys_idx < phys_col_count; ++phys_idx) {
-        const string &field_name = arrow_schema->field(phys_idx)->name();
-        auto col_id = name_to_bq_physical.at(field_name);
-        if (bind_data.mapped_bq_types.empty()) {
-            gstate->scanned_types.emplace_back(bind_data.all_types[col_id]);
-        } else {
-            gstate->scanned_types.emplace_back(bind_data.mapped_bq_types[col_id]);
+    try {
+        BindArrowOutput(context, input, bind_data, *gstate);
+    } catch (const InvalidInputException &) {
+        if (bind_data.bq_table_entry) {
+            bind_data.bq_table_entry->Cast<BigqueryTableEntry>().MarkSchemaStale();
         }
-    }
-
-    vector<idx_t> column_physical_positions;
-    column_physical_positions.reserve(input.column_ids.size());
-    const idx_t invalid_phys_idx = NumericLimits<idx_t>::Maximum();
-    bool contains_rowid = false;
-    for (idx_t col_pos = 0; col_pos < input.column_ids.size(); ++col_pos) {
-        idx_t col_id = input.column_ids[col_pos];
-        if (col_id == COLUMN_IDENTIFIER_ROW_ID || col_id < 0) {
-            contains_rowid = true;
-            column_physical_positions.push_back(invalid_phys_idx);
-            continue;
-        }
-        const string &name = bind_data.names[col_id];
-        idx_t phys_idx = static_cast<idx_t>(arrow_schema->GetFieldIndex(name));
-        if (phys_idx == static_cast<idx_t>(-1)) {
-            throw InternalException("Column '" + name + "' not found in Arrow schema");
-        }
-        column_physical_positions.push_back(phys_idx);
-    }
-
-    bool requires_physical_reorder = false;
-    vector<idx_t> projection_mapping;
-    if (!input.projection_ids.empty()) {
-        projection_mapping.reserve(input.projection_ids.size());
-        for (idx_t out_idx = 0; out_idx < input.projection_ids.size(); ++out_idx) {
-            idx_t col_pos = input.projection_ids[out_idx];
-            D_ASSERT(col_pos < column_physical_positions.size());
-            idx_t phys_idx = column_physical_positions[col_pos];
-            if (phys_idx == invalid_phys_idx) {
-                contains_rowid = true;
-                requires_physical_reorder = true;
-                break;
-            }
-            projection_mapping.push_back(phys_idx);
-            if (phys_idx != col_pos) {
-                requires_physical_reorder = true;
-            }
-        }
-        if (!contains_rowid) {
-            gstate->projection_ids = std::move(projection_mapping);
-        } else {
-            gstate->projection_ids.clear();
-        }
-    } else {
-        projection_mapping.reserve(column_physical_positions.size());
-        for (idx_t out_idx = 0; out_idx < column_physical_positions.size(); ++out_idx) {
-            idx_t phys_idx = column_physical_positions[out_idx];
-            if (phys_idx == invalid_phys_idx) {
-                contains_rowid = true;
-                requires_physical_reorder = true;
-                break;
-            }
-            projection_mapping.push_back(phys_idx);
-            if (phys_idx != out_idx && phys_idx != COLUMN_IDENTIFIER_ROW_ID && phys_idx >= 0) {
-                requires_physical_reorder = true;
-            }
-        }
-        if (!contains_rowid && requires_physical_reorder) {
-            gstate->projection_ids = std::move(projection_mapping);
-        } else {
-            gstate->projection_ids.clear();
-        }
+        throw;
     }
 
     return std::move(gstate);
@@ -295,23 +354,16 @@ unique_ptr<LocalTableFunctionState> BigqueryScanFunction::BigqueryScanInitLocalS
     TableFunctionInitInput &input,
     GlobalTableFunctionState *global_state_p) {
     auto &client_context = context.client;
-    auto &bind_data = input.bind_data->CastNoConst<BigqueryScanBindData>();
     auto &global_state = global_state_p->Cast<BigqueryScanGlobalState>();
 
     auto current_chunk = make_uniq<ArrowArrayWrapper>();
     auto result = make_uniq<BigqueryScanLocalState>(std::move(current_chunk), client_context);
-
-    auto sorted_column_ids = input.column_ids;
-    std::sort(sorted_column_ids.begin(), sorted_column_ids.end());
-
-    result->column_ids = sorted_column_ids;
-    result->filters = input.filters.get();
-    if (!bind_data.projection_pushdown_enabled) {
-        result->column_ids.clear();
-    } else if (!input.projection_ids.empty() || bind_data.requires_cast || !global_state.projection_ids.empty()) {
+    result->column_ids = global_state.output_columns;
+    if (global_state.requires_cast) {
         result->all_columns.Initialize(client_context, global_state.scanned_types);
     }
-    result->stream = ::duckdb::ProduceArrowScan(bind_data, input.column_ids, input.filters.get());
+    ArrowStreamParameters parameters{};
+    result->stream = global_state.factory->ProduceStream(parameters);
     if (!BigqueryScanNextChunk(*result, global_state)) {
         return nullptr;
     }
@@ -324,141 +376,46 @@ void BigqueryScanFunction::BigqueryScanExecute(ClientContext &ctx, TableFunction
         return;
     }
 
-    auto &data = data_p.bind_data->CastNoConst<BigqueryScanBindData>();
     auto &state = data_p.local_state->Cast<BigqueryScanLocalState>();
     auto &gstate = data_p.global_state->Cast<BigqueryScanGlobalState>();
-
-    if (state.chunk_offset >= static_cast<idx_t>(state.chunk->arrow_array.length)) {
-        if (!BigqueryScanNextChunk(state, gstate)) {
-            return;
-        }
+    if (state.chunk_offset >= static_cast<idx_t>(state.chunk->arrow_array.length) &&
+        !BigqueryScanNextChunk(state, gstate)) {
+        return;
     }
 
     auto output_size =
         MinValue<idx_t>(STANDARD_VECTOR_SIZE, NumericCast<idx_t>(state.chunk->arrow_array.length) - state.chunk_offset);
-    data.lines_read += output_size;
-
-    auto ensure_column_id_coverage = [&](DataChunk &chunk) {
-        if (!state.column_ids.empty() && state.column_ids.size() != chunk.ColumnCount()) {
-            state.column_ids.clear();
-        }
-    };
-
-    bool only_rowid_columns = !state.column_ids.empty();
-    for (auto col_id : state.column_ids) {
-        if (col_id != COLUMN_IDENTIFIER_ROW_ID && col_id >= 0) {
-            only_rowid_columns = false;
-            break;
-        }
+    auto &decoded = gstate.requires_cast ? state.all_columns : output;
+    if (gstate.requires_cast) {
+        decoded.Reset();
     }
+    decoded.SetChildCardinality(output_size);
+    ArrowTableFunction::ArrowToDuckDB(state, gstate.arrow_table.GetColumns(), decoded, false, COLUMN_IDENTIFIER_ROW_ID);
 
-    if (gstate.CanRemoveFilterColumns()) {
-        state.all_columns.Reset();
-        state.all_columns.SetChildCardinality(output_size);
-
-        ensure_column_id_coverage(state.all_columns);
-        bool arrow_scan_is_projected = !state.column_ids.empty() && state.column_ids.size() < data.names.size();
-        ArrowTableFunction::ArrowToDuckDB(state,
-                                          data.arrow_table.GetColumns(),
-                                          state.all_columns,
-                                          arrow_scan_is_projected,
-                                          COLUMN_IDENTIFIER_ROW_ID);
-
-        bool geometry_cast_needed = false;
-        if (!data.requires_cast) {
-            if (gstate.projection_ids.empty()) {
-                for (idx_t i = 0; i < output.ColumnCount(); i++) {
-                    auto &src_vec = state.all_columns.data[i];
-                    auto &dst_type = output.data[i].GetType();
-                    if (dst_type.id() == LogicalTypeId::GEOMETRY && src_vec.GetType().id() == LogicalTypeId::VARCHAR) {
-                        geometry_cast_needed = true;
-                        break;
-                    }
-                }
-            } else {
-                for (idx_t i = 0; i < output.ColumnCount(); i++) {
-                    auto proj_id = gstate.projection_ids[i];
-                    auto &src_vec = state.all_columns.data[proj_id];
-                    auto &dst_type = output.data[i].GetType();
-                    if (dst_type.id() == LogicalTypeId::GEOMETRY && src_vec.GetType().id() == LogicalTypeId::VARCHAR) {
-                        geometry_cast_needed = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        bool do_cast = data.requires_cast || geometry_cast_needed;
-        if (!do_cast) {
-            output.ReferenceColumns(state.all_columns, gstate.projection_ids);
-        } else {
-            for (idx_t col_idx = 0; col_idx < output.ColumnCount(); col_idx++) {
-                auto proj_id = gstate.projection_ids[col_idx];
-                VectorOperations::Cast(ctx,
-                                       state.all_columns.data[proj_id],
-                                       output.data[col_idx],
-                                       state.all_columns.size());
-            }
-        }
-    } else {
+    auto row_start = gstate.position.fetch_add(output_size);
+    if (gstate.requires_cast) {
         output.SetChildCardinality(output_size);
-
-        bool geometry_cast_needed = false;
-        if (!data.requires_cast) {
-            for (idx_t i = 0; i < output.ColumnCount(); i++) {
-                auto &dst_type = output.data[i].GetType();
-                const LogicalType &src_type = gstate.scanned_types[i];
-                if (dst_type.id() == LogicalTypeId::GEOMETRY && src_type.id() == LogicalTypeId::VARCHAR) {
-                    geometry_cast_needed = true;
-                    break;
-                }
+    }
+    for (idx_t i = 0; i < output.ColumnCount(); i++) {
+        auto &target = output.data[i];
+        if (state.column_ids[i] == COLUMN_IDENTIFIER_ROW_ID) {
+            if (target.GetType().id() == LogicalTypeId::BIGINT) {
+                target.Sequence(NumericCast<int64_t>(row_start), 1, output_size);
+            } else {
+                target.Reference(Value(target.GetType()), count_t(output_size));
             }
-        }
-
-        bool do_cast = data.requires_cast || geometry_cast_needed;
-        if (!do_cast) {
-            ensure_column_id_coverage(output);
-            bool arrow_scan_is_projected = !state.column_ids.empty() && state.column_ids.size() < data.names.size();
-            ArrowTableFunction::ArrowToDuckDB(state,
-                                              data.arrow_table.GetColumns(),
-                                              output,
-                                              arrow_scan_is_projected,
-                                              COLUMN_IDENTIFIER_ROW_ID);
-        } else {
-            if (only_rowid_columns) {
-                auto rowid_start = gstate.position.fetch_add(output_size);
-                for (idx_t col_idx = 0; col_idx < output.ColumnCount(); col_idx++) {
-                    output.data[col_idx].Sequence(NumericCast<int64_t>(rowid_start), 1, output_size);
-                }
-                output.CheckCardinality(output_size);
-                output.Verify();
-                state.chunk_offset += output.size();
-                return;
-            }
-
-            state.all_columns.Reset();
-            state.all_columns.SetChildCardinality(output_size);
-            ensure_column_id_coverage(state.all_columns);
-            bool arrow_scan_is_projected = !state.column_ids.empty() && state.column_ids.size() < data.names.size();
-            ArrowTableFunction::ArrowToDuckDB(state,
-                                              data.arrow_table.GetColumns(),
-                                              state.all_columns,
-                                              arrow_scan_is_projected,
-                                              COLUMN_IDENTIFIER_ROW_ID);
-            for (idx_t col_idx = 0; col_idx < output.ColumnCount(); col_idx++) {
-                VectorOperations::Cast(ctx,
-                                       state.all_columns.data[col_idx],
-                                       output.data[col_idx],
-                                       state.all_columns.size());
+        } else if (gstate.requires_cast) {
+            auto &source = decoded.data[i];
+            if (source.GetType() == target.GetType()) {
+                target.Reference(source);
+            } else {
+                VectorOperations::Cast(ctx, source, target, output_size);
             }
         }
     }
-
     output.CheckCardinality(output_size);
     output.Verify();
-    state.chunk_offset += output.size();
-
-    gstate.position.fetch_add(output.size());
+    state.chunk_offset += output_size;
 }
 
 static InsertionOrderPreservingMap<string> BigqueryScanToString(TableFunctionToStringInput &input) {
@@ -482,7 +439,7 @@ static BindInfo BigqueryScanGetBindInfo(TableFunctionGetBindInfoInput &input) {
 
 static optional_ptr<TableCatalogEntry> BigqueryScanGetTableEntry(optional_ptr<const FunctionData> bind_data_p) {
     const auto &bind_data = bind_data_p->Cast<BigqueryScanBindData>();
-    return bind_data.bq_table_entry.get_mutable();
+    return bind_data.bq_table_entry ? &bind_data.bq_table_entry->Cast<BigqueryTableEntry>() : nullptr;
 }
 
 static unique_ptr<NodeStatistics> BigqueryScanCardinality(ClientContext &, const FunctionData *bind_data_p) {
@@ -498,17 +455,17 @@ static OperatorPartitionData BigqueryScanGetPartitionData(ClientContext &, Table
     return OperatorPartitionData(state.batch_index);
 }
 
-static double BigqueryScanProgress(ClientContext &,
-                                   const FunctionData *bind_data_p,
-                                   const GlobalTableFunctionState *global_state) {
-    auto &bind_data = bind_data_p->Cast<BigqueryScanBindData>();
-    auto &gstate = global_state->Cast<BigqueryScanGlobalState>();
-    double progress = 0.0;
-    if (bind_data.estimated_row_count > 0) {
-        lock_guard<mutex> glock(gstate.lock);
-        progress = 100.0 * double(gstate.position) / double(bind_data.estimated_row_count);
+double BigqueryScanGlobalState::Progress() const {
+    if (estimated_row_count == 0) {
+        return 0.0;
     }
-    return MinValue<double>(100, progress);
+    return MinValue<double>(100.0, 100.0 * double(position) / double(estimated_row_count));
+}
+
+static double BigqueryScanProgress(ClientContext &,
+                                   const FunctionData *,
+                                   const GlobalTableFunctionState *global_state) {
+    return global_state->Cast<BigqueryScanGlobalState>().Progress();
 }
 
 BigqueryScanFunction::BigqueryScanFunction(bool with_project_or_catalog)

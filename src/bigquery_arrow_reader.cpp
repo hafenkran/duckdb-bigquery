@@ -188,10 +188,46 @@ unique_ptr<ArrowArrayStreamWrapper> BigqueryStreamFactory::ProduceStream(ArrowSt
     return wrapper;
 }
 
+static std::shared_ptr<arrow::Field> NormalizeTimestampForDuckDB(const std::shared_ptr<arrow::Field> &field) {
+    const auto &type = *field->type();
+    switch (type.id()) {
+    case arrow::Type::TIMESTAMP: {
+        const auto &timestamp = static_cast<const arrow::TimestampType &>(type);
+        if (timestamp.unit() == arrow::TimeUnit::MICRO && timestamp.timezone() == "UTC") {
+            return field->WithType(arrow::timestamp(arrow::TimeUnit::MICRO));
+        }
+        break;
+    }
+    case arrow::Type::LIST: {
+        const auto &list = static_cast<const arrow::ListType &>(type);
+        auto child = NormalizeTimestampForDuckDB(list.value_field());
+        return field->WithType(arrow::list(std::move(child)));
+    }
+    case arrow::Type::STRUCT: {
+        const auto &record = static_cast<const arrow::StructType &>(type);
+        arrow::FieldVector fields;
+        fields.reserve(record.num_fields());
+        for (const auto &child : record.fields()) {
+            fields.push_back(NormalizeTimestampForDuckDB(child));
+        }
+        return field->WithType(arrow::struct_(std::move(fields)));
+    }
+    default:
+        break;
+    }
+    return field;
+}
+
 void BigqueryStreamFactory::GetSchema(ArrowSchema &schema) {
 
     auto arrow_schema = SchemaWithDecimal256AsString(reader->GetSchema());
-    auto status = arrow::ExportSchema(*arrow_schema, &schema);
+    // DuckDB exposes BigQuery timestamps as UTC wall-clock microseconds.
+    arrow::FieldVector fields;
+    fields.reserve(arrow_schema->num_fields());
+    for (const auto &field : arrow_schema->fields()) {
+        fields.push_back(NormalizeTimestampForDuckDB(field));
+    }
+    auto status = arrow::ExportSchema(*arrow::schema(std::move(fields)), &schema);
     if (!status.ok()) {
         throw BinderException("Arrow export failed: " + status.ToString());
     }
@@ -260,7 +296,7 @@ BigqueryArrowReader::BigqueryArrowReader(const BigqueryTableRef table_ref,
                 table_string,
                 status.message());
         }
-        throw BinderException("Error while creating read session: " + status.message());
+        throw BigqueryReadSessionException(status);
     }
 
     read_session = make_uniq<google::cloud::bigquery::storage::v1::ReadSession>(std::move(new_session.value()));
