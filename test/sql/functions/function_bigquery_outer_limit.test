@@ -1,0 +1,42 @@
+# name: test/sql/functions/function_bigquery_outer_limit.test
+# description: DuckDB applies outer SQL limits to BigQuery scans and query results
+# group: [functions]
+
+require bigquery
+
+require-env BQ_TEST_PROJECT
+
+statement ok
+SET bq_enable_aggregate_pushdown = false;
+
+foreach rest false true
+
+query I
+SELECT count(*) FROM (
+    SELECT answer
+    FROM bigquery_query('{BQ_TEST_PROJECT}',
+        'SELECT answer FROM UNNEST(GENERATE_ARRAY(1, 4)) AS answer', use_rest_api := {rest})
+    LIMIT 2
+);
+----
+2
+
+endloop
+
+statement ok
+ATTACH 'project=bigquery-public-data dataset=geo_us_boundaries billing_project={BQ_TEST_PROJECT}' AS bq_public
+    (TYPE bigquery, READ_ONLY);
+
+query I
+SELECT count(*) FROM (
+    SELECT * FROM bq_public.geo_us_boundaries.cnecta LIMIT 2
+);
+----
+2
+
+query I
+SELECT count(*) FROM (
+    SELECT * FROM bigquery_scan('bq_public', 'geo_us_boundaries.cnecta') LIMIT 2
+);
+----
+2

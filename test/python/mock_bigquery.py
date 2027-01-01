@@ -200,6 +200,7 @@ class LocalBigQuery(LocalService):
         *,
         rest_https=False,
         post_errors=(),
+        query_answers=(42,),
     ):
         self.statement_type = statement_type
         self.reject_auth = reject_auth
@@ -207,6 +208,7 @@ class LocalBigQuery(LocalService):
         self.anonymous_result = anonymous_result
         self.rest_https = rest_https
         self.post_errors = iter(post_errors)
+        self.query_answers = query_answers
         self.requests = []
         self.uploads = []
         self.grpc_requests = []
@@ -248,12 +250,12 @@ class LocalBigQuery(LocalService):
                         "jobComplete": True,
                         "jobReference": owner.job_reference,
                         "schema": SCHEMA,
-                        "totalRows": "1",
+                        "totalRows": str(len(owner.query_answers)),
                         "totalBytesProcessed": "0",
                         "cacheHit": False,
                     }
                     if not payload.get("dryRun"):
-                        response["rows"] = [{"f": [{"v": "42"}]}]
+                        response["rows"] = [{"f": [{"v": str(answer)}]} for answer in owner.query_answers]
                     self.respond(response)
                 elif path.endswith("/jobs"):
                     job = owner.job(payload.get("configuration", {}).get("query", {}).get("query"))

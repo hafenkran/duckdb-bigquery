@@ -444,7 +444,7 @@ static optional_ptr<TableCatalogEntry> BigqueryScanGetTableEntry(optional_ptr<co
 
 static unique_ptr<NodeStatistics> BigqueryScanCardinality(ClientContext &, const FunctionData *bind_data_p) {
     auto &bind_data = bind_data_p->Cast<BigqueryScanBindData>();
-    return make_uniq<NodeStatistics>(bind_data.estimated_row_count, bind_data.estimated_row_count);
+    return make_uniq<NodeStatistics>(bind_data.estimated_row_count);
 }
 
 static OperatorPartitionData BigqueryScanGetPartitionData(ClientContext &, TableFunctionGetPartitionInput &input) {
