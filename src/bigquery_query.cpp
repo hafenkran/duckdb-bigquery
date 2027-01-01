@@ -421,13 +421,11 @@ static unique_ptr<NodeStatistics> BigqueryQueryCardinality(ClientContext &contex
 
     // REST path
     if (const auto *rest = dynamic_cast<const BigqueryQueryRestBindData *>(base)) {
-        const idx_t n = rest->estimated_row_count;
-        return make_uniq<NodeStatistics>(n, n);
+        return make_uniq<NodeStatistics>(rest->estimated_row_count);
     }
 
     const auto &bind_data = base->Cast<BigqueryScanBindData>();
-    const idx_t n = bind_data.estimated_row_count;
-    return make_uniq<NodeStatistics>(n, n);
+    return make_uniq<NodeStatistics>(bind_data.estimated_row_count);
 }
 
 static double BigqueryQueryProgress(ClientContext &context,
