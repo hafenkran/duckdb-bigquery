@@ -11,8 +11,6 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
 
-#include <arrow/c/bridge.h>
-
 namespace duckdb {
 namespace bigquery {
 
@@ -112,12 +110,12 @@ static unique_ptr<FunctionData> BigqueryQueryBind(ClientContext &context,
 
         ColumnList columns;
         vector<unique_ptr<Constraint>> constraints;
-        bind_data->bq_client->GetTableInfoForQuery(query_string,
-                                                   bind_data->query_parameters,
-                                                   columns,
-                                                   constraints,
-                                                   bind_data->timeout_ms,
-                                                   require_read_only);
+        bind_data->result_schema = bind_data->bq_client->GetTableInfoForQuery(query_string,
+                                                                              bind_data->query_parameters,
+                                                                              columns,
+                                                                              constraints,
+                                                                              bind_data->timeout_ms,
+                                                                              require_read_only);
 
         for (auto &column : columns.Logical()) {
             names.push_back(column.GetName());
@@ -173,34 +171,9 @@ static unique_ptr<FunctionData> BigqueryQueryBind(ClientContext &context,
                                                bind_data->query_timeout_ms,
                                                require_read_only);
 
-    auto arrow_schema_ptr = BigqueryUtils::BuildArrowSchema(columns);
-    auto status = arrow::ExportSchema(*std::move(arrow_schema_ptr), &bind_data->schema_root.arrow_schema);
-    if (!status.ok()) {
-        throw BinderException("Arrow schema export failed: " + status.ToString());
-    }
-
-    vector<LogicalType> mapped_bq_types;
-    BigqueryUtils::PopulateAndMapArrowTableTypes(context,
-                                                 bind_data->arrow_table,
-                                                 bind_data->schema_root,
-                                                 names,
-                                                 return_types,
-                                                 mapped_bq_types,
-                                                 &columns);
-
-    if (return_types.empty()) {
-        throw BinderException("BigQuery query has no columns: " + query_string);
-    }
-
+    BigqueryUtils::GetArrowResultColumns(context, columns, names, return_types);
     bind_data->names = BigqueryUtils::ToStrings(names);
     bind_data->all_types = return_types;
-
-    if (!mapped_bq_types.empty()) {
-        bind_data->mapped_bq_types = std::move(mapped_bq_types);
-        bind_data->requires_cast = true;
-    } else {
-        bind_data->requires_cast = false;
-    }
 
     return std::move(bind_data);
 }
@@ -209,15 +182,152 @@ struct BigqueryQueryDryRunGlobalState : public GlobalTableFunctionState {
     bool finished = false;
 };
 
+using RestField = google::cloud::bigquery::v2::TableFieldSchema;
+using RestFields = google::protobuf::RepeatedPtrField<RestField>;
+
+struct RestResultLayout {
+    vector<idx_t> positions;
+    vector<LogicalType> types;
+};
+
+struct RestResultPage {
+    google::protobuf::RepeatedPtrField<google::protobuf::Struct> rows;
+    RestResultLayout layout;
+};
+
 //! Global state for REST inline results (optional job creation fast path)
 struct BigqueryQueryInlineGlobalState : public GlobalTableFunctionState {
-    google::protobuf::RepeatedPtrField<::google::protobuf::Struct> rows;
+    vector<RestResultPage> pages;
     vector<LogicalType> types;
 
     mutable mutex lock;
-    idx_t current_row = 0;
-    bool done = false;
+    idx_t page_index = 0;
+    idx_t page_row = 0;
+    idx_t rows_read = 0;
+    idx_t total_rows = 0;
 };
+
+static string RestFieldType(const RestField &field) {
+    auto kind = field.type();
+    if (kind == "INT64") {
+        kind = "INTEGER";
+    } else if (kind == "FLOAT64") {
+        kind = "FLOAT";
+    } else if (kind == "BOOL") {
+        kind = "BOOLEAN";
+    } else if (kind == "STRUCT") {
+        kind = "RECORD";
+    }
+    if (kind == "NUMERIC" || kind == "BIGNUMERIC") {
+        auto precision = field.precision();
+        auto scale = field.scale();
+        if (precision == 0 && scale == 0) {
+            auto defaults = BigqueryUtils::ParseNumericPrecisionAndScale(kind);
+            precision = defaults.first;
+            scale = defaults.second;
+        }
+        kind += "(" + to_string(precision) + ", " + to_string(scale) + ")";
+    }
+    return field.mode() == "REPEATED" ? kind + "[]" : kind;
+}
+
+static case_insensitive_map_t<idx_t> IndexRestFields(const RestFields &fields, const string &path) {
+    case_insensitive_map_t<idx_t> positions;
+    for (int i = 0; i < fields.size(); i++) {
+        const auto &name = fields.Get(i).name();
+        if (name.empty() || !positions.emplace(name, i).second) {
+            throw InvalidInputException("BigQuery REST schema mismatch for %s: ambiguous field '%s'", path, name);
+        }
+    }
+    return positions;
+}
+
+static idx_t FindRestField(case_insensitive_map_t<idx_t> &positions,
+                           const string &name,
+                           const string &path,
+                           const string &expected_type) {
+    auto found = positions.find(name);
+    if (found == positions.end()) {
+        throw InvalidInputException("BigQuery REST schema mismatch for %s: expected %s, got no matching field",
+                                    path,
+                                    expected_type);
+    }
+    auto index = found->second;
+    positions.erase(found);
+    return index;
+}
+
+static void CheckRestField(const RestField &expected, const RestField &actual, const string &path) {
+    auto expected_type = RestFieldType(expected);
+    auto actual_type = RestFieldType(actual);
+    if (expected_type != actual_type) {
+        throw InvalidInputException("BigQuery REST schema mismatch for %s: expected %s, got %s",
+                                    path,
+                                    expected_type,
+                                    actual_type);
+    }
+    if (expected.fields().empty() && actual.fields().empty()) {
+        return;
+    }
+    auto positions = IndexRestFields(actual.fields(), path);
+    for (const auto &child : expected.fields()) {
+        auto child_path = path + "." + child.name();
+        auto index = FindRestField(positions, child.name(), child_path, RestFieldType(child));
+        CheckRestField(child, actual.fields(static_cast<int>(index)), child_path);
+    }
+    if (!positions.empty()) {
+        throw InvalidInputException("BigQuery REST schema mismatch for %s: unexpected nested fields", path);
+    }
+}
+
+static bool IsAggregateResultCompatible(const LogicalType &expected, const LogicalType &actual) {
+    if (expected == actual) {
+        return true;
+    }
+    switch (actual.id()) {
+    case LogicalTypeId::BIGINT:
+        return expected.IsIntegral();
+    case LogicalTypeId::DOUBLE:
+        return expected.id() == LogicalTypeId::FLOAT;
+    case LogicalTypeId::DECIMAL:
+        return expected.id() == LogicalTypeId::DECIMAL;
+    case LogicalTypeId::TIMESTAMP:
+        return expected.id() == LogicalTypeId::TIMESTAMP_TZ || expected.id() == LogicalTypeId::TIMESTAMP_SEC ||
+               expected.id() == LogicalTypeId::TIMESTAMP_MS;
+    default:
+        return false;
+    }
+}
+
+static RestResultLayout BindRestLayout(const BigqueryQueryRestBindData &bind_data, const RestFields &fields) {
+    auto positions = IndexRestFields(fields, "query result");
+    RestResultLayout layout;
+    layout.positions.reserve(bind_data.names.size());
+    layout.types.resize(static_cast<idx_t>(fields.size()));
+    for (idx_t i = 0; i < bind_data.names.size(); i++) {
+        const auto &name = bind_data.names[i];
+        const auto &expected = bind_data.types[i];
+        auto index = FindRestField(positions, name, name, expected.ToString());
+        const auto &field = fields.Get(static_cast<int>(index));
+        if (bind_data.result_schema) {
+            CheckRestField(bind_data.result_schema->fields(static_cast<int>(i)), field, name);
+        }
+        auto actual = BigqueryUtils::FieldSchemaToLogicalType(field);
+        if (!bind_data.result_schema && !IsAggregateResultCompatible(expected, actual)) {
+            throw InvalidInputException("BigQuery REST schema mismatch for %s: expected %s, got %s",
+                                        name,
+                                        expected.ToString(),
+                                        actual.ToString());
+        }
+        layout.types[index] = std::move(actual);
+        layout.positions.push_back(index);
+    }
+    if (!positions.empty()) {
+        throw InvalidInputException("BigQuery REST schema mismatch: unexpected result column '%s'",
+                                    positions.begin()->first);
+    }
+    return layout;
+}
 
 static unique_ptr<GlobalTableFunctionState> BigqueryQueryInitGlobal(ClientContext &context,
                                                                     TableFunctionInitInput &input) {
@@ -244,15 +354,32 @@ static unique_ptr<GlobalTableFunctionState> BigqueryQueryInitGlobal(ClientContex
 
         auto gstate = make_uniq<BigqueryQueryInlineGlobalState>();
         gstate->types = bind_data.types;
-        gstate->rows = query_response.rows();
+        RestResultLayout layout;
+        auto add_page = [&](auto &response) {
+            if (response.has_schema()) {
+                layout = BindRestLayout(bind_data, response.schema().fields());
+            }
+            if (response.rows().empty()) {
+                return;
+            }
+            if (layout.positions.empty()) {
+                throw InvalidInputException("BigQuery REST result rows were returned without a result schema");
+            }
+            gstate->total_rows += response.rows_size();
+            gstate->pages.push_back({std::move(*response.mutable_rows()), layout});
+        };
+        add_page(query_response);
 
         // Paginate if there are more results
         string page_token = query_response.page_token();
-        if (!page_token.empty() && query_response.has_job_reference()) {
-            auto job_ref = query_response.job_reference();
+        if (!page_token.empty()) {
+            if (!query_response.has_job_reference()) {
+                throw InvalidInputException("BigQuery REST result has a page token without a job reference");
+            }
+            const auto &job_ref = query_response.job_reference();
             while (!page_token.empty()) {
                 auto next_page = bind_data.bq_client->GetQueryResults(job_ref, page_token);
-                gstate->rows.MergeFrom(next_page.rows());
+                add_page(next_page);
                 page_token = next_page.page_token();
             }
         }
@@ -337,23 +464,24 @@ static void BigqueryQueryExecute(ClientContext &context, TableFunctionInput &dat
     // Inline results (fast path - optional job creation)
     if (auto *gstate = dynamic_cast<BigqueryQueryInlineGlobalState *>(data.global_state.get())) {
         lock_guard<mutex> glock(gstate->lock);
-        if (gstate->done) {
+        if (gstate->page_index == gstate->pages.size()) {
             return;
         }
 
-        idx_t rows_to_read =
-            MinValue<idx_t>(STANDARD_VECTOR_SIZE, static_cast<idx_t>(gstate->rows.size()) - gstate->current_row);
-        if (rows_to_read == 0) {
-            gstate->done = true;
-            return;
-        }
-
+        const auto &page = gstate->pages[gstate->page_index];
         output.Reset();
-        BigqueryUtils::FillChunkFromRestRows(gstate->rows, gstate->current_row, rows_to_read, gstate->types, output);
-        gstate->current_row += output.size();
-
-        if (gstate->current_row >= static_cast<idx_t>(gstate->rows.size())) {
-            gstate->done = true;
+        BigqueryUtils::FillChunkFromRestRows(page.rows,
+                                             gstate->page_row,
+                                             STANDARD_VECTOR_SIZE,
+                                             gstate->types,
+                                             output,
+                                             page.layout.positions,
+                                             page.layout.types);
+        gstate->page_row += output.size();
+        gstate->rows_read += output.size();
+        if (gstate->page_row == static_cast<idx_t>(page.rows.size())) {
+            gstate->page_index++;
+            gstate->page_row = 0;
         }
         return;
     }
@@ -442,31 +570,13 @@ static double BigqueryQueryProgress(ClientContext &context,
     // Inline results
     if (const auto *inline_gs = dynamic_cast<const BigqueryQueryInlineGlobalState *>(global_state)) {
         lock_guard<mutex> glock(inline_gs->lock);
-        if (inline_gs->done || inline_gs->rows.empty()) {
+        if (inline_gs->total_rows == 0) {
             return 100.0;
         }
-        return 100.0 * static_cast<double>(inline_gs->current_row) / static_cast<double>(inline_gs->rows.size());
+        return 100.0 * double(inline_gs->rows_read) / double(inline_gs->total_rows);
     }
 
-    const auto *b = bind_data_p;
-    const auto *gs = global_state;
-
-    idx_t estimated = 0;
-    idx_t position = 0;
-
-    const auto &bind_data = b->Cast<BigqueryScanBindData>();
-    auto &gstate = gs->Cast<BigqueryScanGlobalState>();
-    estimated = bind_data.estimated_row_count;
-    if (estimated > 0) {
-        lock_guard<mutex> glock(gstate.lock);
-        position = gstate.position;
-    }
-
-    double progress = 0.0;
-    if (estimated > 0) {
-        progress = 100.0 * static_cast<double>(position) / static_cast<double>(estimated);
-    }
-    return MinValue<double>(100.0, progress);
+    return global_state->Cast<BigqueryScanGlobalState>().Progress();
 }
 
 BigqueryQueryFunction::BigqueryQueryFunction()

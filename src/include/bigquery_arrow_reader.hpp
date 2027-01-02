@@ -1,6 +1,8 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "duckdb/common/exception/binder_exception.hpp"
+#include "duckdb/common/once_flag.hpp"
 #include "duckdb/function/table/arrow.hpp"
 
 #include <arrow/api.h>
@@ -19,6 +21,15 @@ namespace duckdb {
 namespace bigquery {
 
 struct BigqueryArrowReader;
+
+class BigqueryReadSessionException : public BinderException {
+public:
+    explicit BigqueryReadSessionException(const google::cloud::Status &status)
+        : BinderException("Error while creating read session: " + status.message()), status_code(status.code()) {
+    }
+
+    const google::cloud::StatusCode status_code;
+};
 
 class BigqueryStreamFactory : public ArrowScanFactory {
 public:
@@ -55,7 +66,8 @@ public:
     unique_ptr<google::cloud::bigquery_storage_v1::BigQueryReadClient> CreateReadClient() const;
 
     std::shared_ptr<arrow::Schema> ReadSchema(const google::cloud::bigquery::storage::v1::ArrowSchema &schema);
-    std::shared_ptr<arrow::RecordBatch> ReadBatch(const google::cloud::bigquery::storage::v1::ArrowRecordBatch &batch);
+    arrow::Result<std::shared_ptr<arrow::RecordBatch>> ReadBatch(
+        const google::cloud::bigquery::storage::v1::ArrowRecordBatch &batch);
 
 private:
     BigqueryTableRef table_ref;
@@ -71,6 +83,8 @@ private:
     std::shared_ptr<arrow::Schema> arrow_schema;
 
     bool localhost_test_env;
+    OnceFlag ipc_schema_once;
+    arrow::Status ipc_schema_status;
 };
 
 } // namespace bigquery

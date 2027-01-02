@@ -15,13 +15,7 @@
 namespace duckdb {
 namespace bigquery {
 
-struct BigqueryScanBindData : public ArrowScanFunctionData {
-    BigqueryScanBindData() : ArrowScanFunctionData(nullptr) {
-    }
-
-    BigqueryScanBindData(const BigqueryScanBindData &) = delete;
-    BigqueryScanBindData &operator=(const BigqueryScanBindData &) = delete;
-
+struct BigqueryScanBindData : public TableFunctionData {
     BigqueryTableRef table_ref;
     string query;
     vector<Value> query_parameters;
@@ -30,22 +24,16 @@ struct BigqueryScanBindData : public ArrowScanFunctionData {
 
     BigqueryConfig bq_config;
     shared_ptr<BigqueryClient> bq_client;
-    optional_ptr<BigqueryCatalog> bq_catalog;
-    optional_ptr<BigqueryTableEntry> bq_table_entry;
+    shared_ptr<CatalogEntry> bq_table_entry;
     bool scan_through_attachment = false;
 
     vector<string> names;
-    vector<LogicalType> mapped_bq_types;
+    vector<LogicalType> all_types;
 
     idx_t estimated_row_count = 1;
-    bool requires_cast = false;
 
     bool RequiresQueryExec() const {
         return !query.empty();
-    }
-
-    string ParentString() const {
-        return BigqueryUtils::FormatParentString(table_ref.project_id);
     }
 
     string TableString() const {
@@ -54,9 +42,15 @@ struct BigqueryScanBindData : public ArrowScanFunctionData {
 };
 
 struct BigqueryScanGlobalState : public ArrowScanGlobalState {
-    mutable mutex lock;
+    shared_ptr<ArrowScanFactory> factory;
+    ArrowTableSchema arrow_table;
+    vector<column_t> output_columns;
+    bool requires_cast = false; // signal no cast path needed
+    idx_t estimated_row_count = 0;
     atomic<idx_t> position = 0;
     atomic<idx_t> next_batch_index = 0;
+
+    double Progress() const;
 };
 
 struct BigqueryScanLocalState : public ArrowScanLocalState {
@@ -65,7 +59,6 @@ struct BigqueryScanLocalState : public ArrowScanLocalState {
     }
 
     unique_ptr<ArrowArrayStreamWrapper> stream;
-    DataChunk tmp_bq_chunk;
 };
 
 struct BigqueryScanFunction : public TableFunction {

@@ -535,6 +535,11 @@ static bool TryAggregateSQL(const BigqueryAggregateSource &source,
         return false;
     }
     aggregate_sql = bigquery_function + "(" + (is_distinct ? "DISTINCT " : "") + argument_sql + ")";
+    if (function_name == "avg" && argument.GetReturnType().id() == LogicalTypeId::DECIMAL &&
+        aggregate_expr.GetReturnType().id() == LogicalTypeId::DOUBLE) {
+        // BigQuery's decimal AVG returns NUMERIC while DuckDB's returns DOUBLE.
+        aggregate_sql = "CAST(" + aggregate_sql + " AS FLOAT64)";
+    }
     return true;
 }
 
@@ -556,6 +561,7 @@ static bool HasSingleCompleteGroupingSet(const LogicalAggregate &aggregate) {
 static bool TryBuildAggregateQuery(LogicalAggregate &aggregate,
                                    BigqueryAggregateSource &source,
                                    vector<string> &names,
+                                   vector<string> &result_names,
                                    vector<LogicalType> &types,
                                    string &query) {
     if (!HasSingleCompleteGroupingSet(aggregate) || !aggregate.grouping_functions.empty()) {
@@ -588,6 +594,7 @@ static bool TryBuildAggregateQuery(LogicalAggregate &aggregate,
         select_entries.push_back(group_sql + " AS " + internal_name);
         group_entries.push_back(std::move(group_sql));
         names.push_back(internal_name);
+        result_names.push_back(internal_name);
         types.push_back(group->GetReturnType());
     }
     for (idx_t aggregate_idx = 0; aggregate_idx < aggregate.expressions.size(); aggregate_idx++) {
@@ -603,6 +610,7 @@ static bool TryBuildAggregateQuery(LogicalAggregate &aggregate,
         const auto internal_name = string(BQ_AGGREGATE_COLUMN_PREFIX) + to_string(aggregate_idx);
         select_entries.push_back(aggregate_sql + " AS " + internal_name);
         names.push_back(expr->GetAlias().empty() ? internal_name : expr->GetAlias().GetIdentifierName());
+        result_names.push_back(internal_name);
         types.push_back(expr->GetReturnType());
     }
 
@@ -619,6 +627,7 @@ static bool TryBuildAggregateQuery(LogicalAggregate &aggregate,
 static unique_ptr<LogicalOperator> CreateAggregateQueryGet(LogicalAggregate &aggregate,
                                                            BigqueryAggregateSource &source,
                                                            vector<string> names,
+                                                           vector<string> result_names,
                                                            vector<LogicalType> types,
                                                            string query) {
     const bool grouped = !aggregate.groups.empty();
@@ -631,7 +640,7 @@ static unique_ptr<LogicalOperator> CreateAggregateQueryGet(LogicalAggregate &agg
     bind_data->query = std::move(query);
     bind_data->query_parameters = std::move(source.query_parameters);
     bind_data->timeout_ms = source.timeout_ms;
-    bind_data->names = names;
+    bind_data->names = std::move(result_names);
     bind_data->types = types;
     bind_data->estimated_row_count = estimated_row_count;
 
@@ -673,9 +682,10 @@ static void RewriteAggregate(unique_ptr<LogicalOperator> &node,
     }
     BigqueryAggregateSource source;
     vector<string> names;
+    vector<string> result_names;
     vector<LogicalType> types;
     string query;
-    if (!TryBuildAggregateQuery(aggregate, source, names, types, query)) {
+    if (!TryBuildAggregateQuery(aggregate, source, names, result_names, types, query)) {
         return;
     }
 
@@ -687,7 +697,12 @@ static void RewriteAggregate(unique_ptr<LogicalOperator> &node,
                 ColumnBinding(aggregate.group_index, ProjectionIndex(group_count + aggregate_idx)));
         }
     }
-    node = CreateAggregateQueryGet(aggregate, source, std::move(names), std::move(types), std::move(query));
+    node = CreateAggregateQueryGet(aggregate,
+                                   source,
+                                   std::move(names),
+                                   std::move(result_names),
+                                   std::move(types),
+                                   std::move(query));
 }
 
 static void RewriteBigqueryAggregates(unique_ptr<LogicalOperator> &node,

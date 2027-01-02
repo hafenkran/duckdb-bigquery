@@ -9,13 +9,6 @@
 #include "storage/bigquery_table_entry.hpp"
 #include "storage/bigquery_transaction.hpp"
 
-#include "duckdb/common/string_util.hpp"
-
-#include <arrow/c/bridge.h>
-#include <arrow/util/iterator.h>
-
-#include <iostream>
-
 namespace duckdb {
 namespace bigquery {
 
@@ -33,79 +26,20 @@ unique_ptr<BaseStatistics> BigqueryTableEntry::GetStatistics(ClientContext &cont
 
 TableFunction BigqueryTableEntry::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
     auto &bigquery_catalog = catalog.Cast<BigqueryCatalog>();
-    auto catalog_transaction = bigquery_catalog.GetCatalogTransaction(context);
-    auto bigquery_transaction = dynamic_cast<BigqueryTransaction *>(catalog_transaction.transaction.get());
+    auto &bigquery_transaction = BigqueryTransaction::Get(context, bigquery_catalog);
 
     auto result = make_uniq<BigqueryScanBindData>();
     result->table_ref =
         BigqueryTableRef(bigquery_catalog.GetProjectID(), schema.name.GetIdentifierName(), name.GetIdentifierName());
-    result->bq_client = bigquery_transaction->GetBigqueryClient();
-    result->bq_catalog = &bigquery_catalog;
-    result->bq_table_entry = *this;
+    result->bq_client = bigquery_transaction.GetBigqueryClient();
+    result->bq_table_entry = bigquery_transaction.GetEntryReference(*this);
     result->bq_config = bigquery_catalog.config;
 
-    auto arrow_schema_ptr = BigqueryUtils::BuildArrowSchema(columns);
-    auto status = arrow::ExportSchema(*arrow_schema_ptr, &result->schema_root.arrow_schema);
-    if (!status.ok()) {
-        throw BinderException("Arrow schema export failed: " + status.ToString());
-    }
-
-    vector<Identifier> physical_names;
-    vector<LogicalType> physical_return_types;
-    vector<LogicalType> util_mapped_bq_types;
-    BigqueryUtils::PopulateAndMapArrowTableTypes(context,
-                                                 result->arrow_table,
-                                                 result->schema_root,
-                                                 physical_names,
-                                                 physical_return_types,
-                                                 util_mapped_bq_types,
-                                                 &columns);
-    if (physical_return_types.empty()) {
+    if (columns.empty()) {
         throw BinderException("BigQuery table has no columns");
     }
-
-    vector<LogicalType> user_return_types;
-    user_return_types.reserve(columns.LogicalColumnCount());
-    vector<string> user_names;
-    user_names.reserve(columns.LogicalColumnCount());
-    for (auto &col : columns.Logical()) {
-        user_return_types.push_back(col.GetType());
-        user_names.push_back(col.GetName().GetIdentifierName());
-    }
-
-    if (user_return_types.size() != physical_return_types.size()) {
-        const auto physical_count = static_cast<uint64_t>(physical_return_types.size());
-        const auto user_count = static_cast<uint64_t>(user_return_types.size());
-        throw InternalException(
-            StringUtil::Format("Arrow schema column count (%llu) != catalog column count (%llu) for table %s",
-                               physical_count,
-                               user_count,
-                               name));
-    }
-
-    bool requires_cast = false;
-    vector<LogicalType> mapped_bq_types;
-    mapped_bq_types.reserve(user_return_types.size());
-    for (idx_t i = 0; i < user_return_types.size(); i++) {
-        const auto &user_type = user_return_types[i];
-        const auto &chosen_physical = util_mapped_bq_types.empty() ? physical_return_types[i] : util_mapped_bq_types[i];
-
-        if (chosen_physical != user_type) {
-            requires_cast = true;
-        }
-        mapped_bq_types.push_back(chosen_physical);
-    }
-    if (!requires_cast) {
-        mapped_bq_types.clear();
-    }
-
-    result->names = std::move(user_names);
-    result->all_types = std::move(user_return_types);
-    if (requires_cast) {
-        result->mapped_bq_types = std::move(mapped_bq_types);
-    }
-    result->requires_cast = requires_cast;
-
+    result->names = columns.GetColumnNames();
+    result->all_types = columns.GetColumnTypes();
     bind_data = std::move(result);
 
     auto function = BigqueryScanFunction();

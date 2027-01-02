@@ -27,6 +27,7 @@ public:
     shared_ptr<duckdb::bigquery::BigqueryClient> GetBigqueryClient();
     static BigqueryTransaction &Get(ClientContext &context, Catalog &catalog);
     optional_ptr<CatalogEntry> ReferenceEntry(shared_ptr<CatalogEntry> &entry);
+    shared_ptr<CatalogEntry> GetEntryReference(CatalogEntry &entry) const;
 
     AccessMode GetAccessMode() const {
         return access_mode;

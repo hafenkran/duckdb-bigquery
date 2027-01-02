@@ -119,12 +119,12 @@ public:
                          const string &table_id,
                          ColumnList &res_columns,
                          vector<unique_ptr<Constraint>> &res_constraints);
-    void GetTableInfoForQuery(const string &query,
-                              const vector<Value> &query_parameters,
-                              ColumnList &res_columns,
-                              vector<unique_ptr<Constraint>> &res_constraints,
-                              const std::optional<int> &timeout_ms = std::nullopt,
-                              bool require_read_only = false);
+    google::cloud::bigquery::v2::TableSchema GetTableInfoForQuery(const string &query,
+                                                                  const vector<Value> &query_parameters,
+                                                                  ColumnList &res_columns,
+                                                                  vector<unique_ptr<Constraint>> &res_constraints,
+                                                                  const std::optional<int> &timeout_ms = std::nullopt,
+                                                                  bool require_read_only = false);
 
     vector<google::cloud::bigquery::v2::ListFormatJob> ListJobs(const ListJobsParams &params);
     google::cloud::bigquery::v2::Job GetJob(const string &job_id, const string &location = "");

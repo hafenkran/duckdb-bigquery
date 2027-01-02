@@ -225,13 +225,10 @@ public:
                                                         bool nullable = true);
     static std::shared_ptr<arrow::Schema> BuildArrowSchema(const ColumnList &cols);
 
-    static void PopulateAndMapArrowTableTypes(ClientContext &context,
-                                              ArrowTableSchema &arrow_table,
-                                              ArrowSchemaWrapper &schema_root,
-                                              vector<Identifier> &names,
-                                              vector<LogicalType> &return_types,
-                                              vector<LogicalType> &mapped_bq_types,
-                                              const ColumnList *source_columns = nullptr);
+    static void GetArrowResultColumns(ClientContext &context,
+                                      const ColumnList &source_columns,
+                                      vector<Identifier> &names,
+                                      vector<LogicalType> &return_types);
 
     static string LogicalTypeToBigquerySQL(const LogicalType &type);
     static LogicalType BigquerySQLToLogicalType(const string &type);
@@ -256,7 +253,9 @@ public:
                                       idx_t start_row,
                                       idx_t count,
                                       const vector<LogicalType> &types,
-                                      DataChunk &output);
+                                      DataChunk &output,
+                                      const vector<idx_t> &positions = {},
+                                      const vector<LogicalType> &source_types = {});
 
     static std::map<string, string> ParseOptionalLabelsParameter(const named_argument_map_t &named_parameters);
     static std::optional<int> ParseTimeoutMsParameter(const named_argument_map_t &named_parameters);

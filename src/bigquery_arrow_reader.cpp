@@ -168,7 +168,7 @@ unique_ptr<ArrowArrayStreamWrapper> BigqueryStreamFactory::ProduceStream(ArrowSt
             }
 
             const auto &arrow_msg = resp_or->arrow_record_batch();
-            auto batch = st->reader->ReadBatch(arrow_msg);
+            ARROW_ASSIGN_OR_RAISE(auto batch, st->reader->ReadBatch(arrow_msg));
             st->it++;
             if (!batch) {
                 return arrow::Status::IOError("Arrow deserialization failed");
@@ -188,10 +188,46 @@ unique_ptr<ArrowArrayStreamWrapper> BigqueryStreamFactory::ProduceStream(ArrowSt
     return wrapper;
 }
 
+static std::shared_ptr<arrow::Field> NormalizeTimestampForDuckDB(const std::shared_ptr<arrow::Field> &field) {
+    const auto &type = *field->type();
+    switch (type.id()) {
+    case arrow::Type::TIMESTAMP: {
+        const auto &timestamp = static_cast<const arrow::TimestampType &>(type);
+        if (timestamp.unit() == arrow::TimeUnit::MICRO && timestamp.timezone() == "UTC") {
+            return field->WithType(arrow::timestamp(arrow::TimeUnit::MICRO));
+        }
+        break;
+    }
+    case arrow::Type::LIST: {
+        const auto &list = static_cast<const arrow::ListType &>(type);
+        auto child = NormalizeTimestampForDuckDB(list.value_field());
+        return field->WithType(arrow::list(std::move(child)));
+    }
+    case arrow::Type::STRUCT: {
+        const auto &record = static_cast<const arrow::StructType &>(type);
+        arrow::FieldVector fields;
+        fields.reserve(record.num_fields());
+        for (const auto &child : record.fields()) {
+            fields.push_back(NormalizeTimestampForDuckDB(child));
+        }
+        return field->WithType(arrow::struct_(std::move(fields)));
+    }
+    default:
+        break;
+    }
+    return field;
+}
+
 void BigqueryStreamFactory::GetSchema(ArrowSchema &schema) {
 
     auto arrow_schema = SchemaWithDecimal256AsString(reader->GetSchema());
-    auto status = arrow::ExportSchema(*arrow_schema, &schema);
+    // DuckDB exposes BigQuery timestamps as UTC wall-clock microseconds.
+    arrow::FieldVector fields;
+    fields.reserve(arrow_schema->num_fields());
+    for (const auto &field : arrow_schema->fields()) {
+        fields.push_back(NormalizeTimestampForDuckDB(field));
+    }
+    auto status = arrow::ExportSchema(*arrow::schema(std::move(fields)), &schema);
     if (!status.ok()) {
         throw BinderException("Arrow export failed: " + status.ToString());
     }
@@ -260,7 +296,7 @@ BigqueryArrowReader::BigqueryArrowReader(const BigqueryTableRef table_ref,
                 table_string,
                 status.message());
         }
-        throw BinderException("Error while creating read session: " + status.message());
+        throw BigqueryReadSessionException(status);
     }
 
     read_session = make_uniq<google::cloud::bigquery::storage::v1::ReadSession>(std::move(new_session.value()));
@@ -316,42 +352,37 @@ std::shared_ptr<arrow::Schema> BigqueryArrowReader::ReadSchema(
     return arrow_schema_res.ValueOrDie();
 }
 
-std::shared_ptr<arrow::RecordBatch> BigqueryArrowReader::ReadBatch(
+arrow::Result<BatchPtr> BigqueryArrowReader::ReadBatch(
     const google::cloud::bigquery::storage::v1::ArrowRecordBatch &batch) {
-    std::shared_ptr<arrow::RecordBatch> arrow_batch;
-    auto schema = GetSchema();
-
     if (localhost_test_env) {
         auto arrow_buffer = arrow::Buffer::FromString(batch.serialized_record_batch());
         arrow::io::BufferReader buffer_reader(arrow_buffer);
-        auto arrow_reader_result = arrow::ipc::RecordBatchStreamReader::Open(&buffer_reader);
-        if (!arrow_reader_result.ok()) {
-            throw BinderException("Failed to create RecordBatchStreamReader: " +
-                                  arrow_reader_result.status().ToString());
-        }
-        std::shared_ptr<arrow::ipc::RecordBatchStreamReader> arrow_reader = arrow_reader_result.ValueOrDie();
+        ARROW_ASSIGN_OR_RAISE(auto arrow_reader, arrow::ipc::RecordBatchStreamReader::Open(&buffer_reader));
 
-        auto arrow_read_result = arrow_reader->ReadNext(&arrow_batch);
-        if (!arrow_read_result.ok() || arrow_batch == nullptr) {
-            throw BinderException("Failed to read Arrow RecordBatch");
-        }
-    } else {
-        auto arrow_buffer =
-            arrow::Buffer::Wrap(batch.serialized_record_batch().data(), batch.serialized_record_batch().size());
-        arrow::io::BufferReader buffer_reader(arrow_buffer);
-
-        auto options = arrow::ipc::IpcReadOptions::Defaults();
-        options.use_threads = true;
-
-        arrow::Result<std::shared_ptr<arrow::RecordBatch>> arrow_record_batch_res =
-            arrow::ipc::ReadRecordBatch(schema, nullptr, options, &buffer_reader);
-        if (!arrow_record_batch_res.ok()) {
-            throw BinderException("Failed to read Arrow RecordBatch: " + arrow_record_batch_res.status().message());
-        }
-
-        arrow_batch = arrow_record_batch_res.ValueOrDie();
+        // Custom endpoints send self-contained IPC streams. DuckDB uses the read session's column positions.
+        // Check the first IPC schema and assume it stays constant across all streams in this session.
+        CallOnce(ipc_schema_once, [&] {
+            const auto expected = GetSchema();
+            const auto actual = arrow_reader->schema();
+            if (!expected->Equals(*actual)) {
+                ipc_schema_status = arrow::Status::Invalid("BigQuery Arrow schema mismatch for ",
+                                                           table_ref.TableString(),
+                                                           ": read session expected ",
+                                                           expected->ToString(),
+                                                           ", got ",
+                                                           actual->ToString());
+            }
+        });
+        ARROW_RETURN_NOT_OK(ipc_schema_status);
+        return arrow_reader->Next();
     }
-    return arrow_batch;
+
+    auto arrow_buffer =
+        arrow::Buffer::Wrap(batch.serialized_record_batch().data(), batch.serialized_record_batch().size());
+    arrow::io::BufferReader buffer_reader(arrow_buffer);
+    auto options = arrow::ipc::IpcReadOptions::Defaults();
+    options.use_threads = true;
+    return arrow::ipc::ReadRecordBatch(GetSchema(), nullptr, options, &buffer_reader);
 }
 
 int64_t BigqueryArrowReader::GetEstimatedRowCount() {

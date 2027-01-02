@@ -1236,16 +1236,17 @@ bool BigqueryClient::TryGetTableInfo(const string &dataset_id,
     return true;
 }
 
-void BigqueryClient::GetTableInfoForQuery(const string &query,
-                                          const vector<Value> &query_parameters,
-                                          ColumnList &res_columns,
-                                          vector<unique_ptr<Constraint>> &res_constraints,
-                                          const std::optional<int> &timeout_ms,
-                                          bool require_read_only) {
+google::cloud::bigquery::v2::TableSchema BigqueryClient::GetTableInfoForQuery(
+    const string &query,
+    const vector<Value> &query_parameters,
+    ColumnList &res_columns,
+    vector<unique_ptr<Constraint>> &res_constraints,
+    const std::optional<int> &timeout_ms,
+    bool require_read_only) {
     if (require_read_only) {
         auto schema = GetReadOnlyQuerySchema(query, query_parameters, timeout_ms);
         MapTableSchema(schema, res_columns, res_constraints);
-        return;
+        return schema;
     }
     auto query_response = ExecuteQuery(query, "", true, query_parameters, false, timeout_ms);
     if (!query_response.has_schema()) {
@@ -1253,6 +1254,7 @@ void BigqueryClient::GetTableInfoForQuery(const string &query,
     }
     auto schema = query_response.schema();
     MapTableSchema(schema, res_columns, res_constraints);
+    return schema;
 }
 
 google::cloud::bigquery::v2::TableSchema BigqueryClient::GetReadOnlyQuerySchema(const string &query,
@@ -1560,8 +1562,6 @@ void BigqueryClient::MergeQueryResultsResponse(
     const google::cloud::bigquery::v2::GetQueryResultsResponse &results_response) {
     if (results_response.has_schema()) {
         *query_response.mutable_schema() = results_response.schema();
-    } else {
-        query_response.clear_schema();
     }
     if (results_response.has_job_reference()) {
         *query_response.mutable_job_reference() = results_response.job_reference();

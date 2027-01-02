@@ -100,6 +100,10 @@ void BigqueryTableSet::LoadEntries(ClientContext &, BigqueryTransaction &transac
     }
 }
 
+bool BigqueryTableSet::NeedsReload(const CatalogEntry &entry) const {
+    return entry.Cast<BigqueryTableEntry>().SchemaIsStale();
+}
+
 optional_ptr<CatalogEntry> BigqueryTableSet::ReloadEntry(ClientContext &,
                                                          BigqueryTransaction &transaction,
                                                          const string &table_name) {
@@ -110,6 +114,7 @@ optional_ptr<CatalogEntry> BigqueryTableSet::ReloadEntry(ClientContext &,
                                    table_name,
                                    table_info->create_info->columns,
                                    table_info->create_info->constraints)) {
+        EraseEntryInternal(table_name, /*stale_only=*/true);
         return nullptr;
     }
     auto table_entry = make_shared_ptr<BigqueryTableEntry>(catalog, schema, *table_info);

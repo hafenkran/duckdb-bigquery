@@ -52,6 +52,13 @@ void BigqueryCatalogSet::Scan(ClientContext &context, const std::function<void(C
     }
 
     for (auto &entry : entry_refs) {
+        if (NeedsReload(*entry)) {
+            auto refreshed = GetEntry(context, entry->name.GetIdentifierName());
+            if (refreshed) {
+                callback(*refreshed);
+            }
+            continue;
+        }
         auto pinned_entry = transaction.ReferenceEntry(entry);
         callback(*pinned_entry);
     }
@@ -64,7 +71,7 @@ optional_ptr<CatalogEntry> BigqueryCatalogSet::GetEntry(ClientContext &context, 
     {
         lock_guard<mutex> lock(entry_lock);
         auto entry = entries.find(name);
-        if (entry != entries.end()) {
+        if (entry != entries.end() && !NeedsReload(*entry->second)) {
             return transaction.ReferenceEntry(entry->second);
         }
     }
@@ -74,7 +81,7 @@ optional_ptr<CatalogEntry> BigqueryCatalogSet::GetEntry(ClientContext &context, 
         {
             lock_guard<mutex> entry_guard(entry_lock);
             auto entry = entries.find(name);
-            if (entry != entries.end()) {
+            if (entry != entries.end() && !NeedsReload(*entry->second)) {
                 return transaction.ReferenceEntry(entry->second);
             }
         }
@@ -100,9 +107,12 @@ void BigqueryCatalogSet::ClearEntries() {
     is_loaded = false;
 }
 
-void BigqueryCatalogSet::EraseEntryInternal(const string &name) {
+void BigqueryCatalogSet::EraseEntryInternal(const string &name, bool stale_only) {
     lock_guard<mutex> lock(entry_lock);
-    entries.erase(name);
+    auto entry = entries.find(name);
+    if (entry != entries.end() && (!stale_only || NeedsReload(*entry->second))) {
+        entries.erase(entry);
+    }
 }
 
 optional_ptr<CatalogEntry> BigqueryCatalogSet::ReloadEntry(ClientContext &, BigqueryTransaction &, const string &) {

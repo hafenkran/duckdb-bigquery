@@ -30,6 +30,7 @@ protected:
     bool SupportReload() const override {
         return true;
     }
+    bool NeedsReload(const CatalogEntry &entry) const override;
     optional_ptr<CatalogEntry> ReloadEntry(ClientContext &context,
                                            BigqueryTransaction &transaction,
                                            const string &table_name) override;
