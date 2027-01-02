@@ -110,7 +110,31 @@ unique_ptr<FunctionData> BigqueryScanFunction::BigqueryScanBind(ClientContext &c
     return std::move(bind_data);
 }
 
-static void CheckArrowType(const LogicalType &expected, const LogicalType &actual, const string &path) {
+static void CheckArrowGeographyMetadata(const LogicalType &expected, const arrow::Field &field, const string &path) {
+    const auto &metadata = field.metadata();
+    if (!metadata) {
+        return;
+    }
+    const auto extension = metadata->Get("ARROW:extension:name").ValueOr("");
+    const auto sql_type = metadata->Get("sqlType").ValueOr("");
+    // Untagged UTF-8 is also used for WKT by endpoints that omit type annotations.
+    if (sql_type.empty() && !StringUtil::StartsWith(extension, "google:sqlType:")) {
+        return;
+    }
+    const bool geography = extension == "google:sqlType:geography" || sql_type == "GEOGRAPHY";
+    const bool expected_geography = BigqueryUtils::IsGeographyType(expected);
+    if (geography != expected_geography) {
+        throw InvalidInputException("BigQuery schema mismatch for %s: expected %s, got %s",
+                                    path,
+                                    expected_geography ? "GEOGRAPHY" : "VARCHAR",
+                                    geography ? "GEOGRAPHY" : "VARCHAR");
+    }
+}
+
+static void CheckArrowType(const LogicalType &expected,
+                           const LogicalType &actual,
+                           const arrow::Field &field,
+                           const string &path) {
     if (expected.id() != actual.id()) {
         throw InvalidInputException("BigQuery schema mismatch for %s: expected %s, got %s",
                                     path,
@@ -118,6 +142,9 @@ static void CheckArrowType(const LogicalType &expected, const LogicalType &actua
                                     actual.ToString());
     }
     switch (expected.id()) {
+    case LogicalTypeId::VARCHAR:
+        CheckArrowGeographyMetadata(expected, field, path);
+        break;
     case LogicalTypeId::DECIMAL:
         if (DecimalType::GetWidth(expected) != DecimalType::GetWidth(actual) ||
             DecimalType::GetScale(expected) != DecimalType::GetScale(actual)) {
@@ -128,31 +155,44 @@ static void CheckArrowType(const LogicalType &expected, const LogicalType &actua
         }
         break;
     case LogicalTypeId::LIST:
-        CheckArrowType(ListType::GetChildType(expected), ListType::GetChildType(actual), path + "[]");
+        if (field.type()->num_fields() != 1) {
+            throw InvalidInputException("BigQuery schema mismatch for %s: invalid Arrow list layout", path);
+        }
+        CheckArrowType(ListType::GetChildType(expected),
+                       ListType::GetChildType(actual),
+                       *field.type()->field(0),
+                       path + "[]");
         break;
     case LogicalTypeId::STRUCT: {
         const auto &expected_fields = StructType::GetChildTypes(expected);
         const auto &actual_fields = StructType::GetChildTypes(actual);
-        identifier_map_t<const LogicalType *> actual_types;
-        for (const auto &field : actual_fields) {
-            if (!actual_types.emplace(field.first, &field.second).second) {
+        if (NumericCast<idx_t>(field.type()->num_fields()) != actual_fields.size()) {
+            throw InvalidInputException("BigQuery schema mismatch for %s: invalid Arrow struct layout", path);
+        }
+        identifier_map_t<idx_t> actual_positions;
+        for (idx_t i = 0; i < actual_fields.size(); i++) {
+            if (!actual_positions.emplace(actual_fields[i].first, i).second) {
                 throw InvalidInputException("BigQuery schema mismatch for %s.%s: ambiguous Arrow field",
                                             path,
-                                            field.first.GetIdentifierName());
+                                            actual_fields[i].first.GetIdentifierName());
             }
         }
-        for (const auto &field : expected_fields) {
-            auto match = actual_types.find(field.first);
-            auto child_path = path + "." + field.first.GetIdentifierName();
-            if (match == actual_types.end()) {
+        for (const auto &child : expected_fields) {
+            auto match = actual_positions.find(child.first);
+            auto child_path = path + "." + child.first.GetIdentifierName();
+            if (match == actual_positions.end()) {
                 throw InvalidInputException("BigQuery schema mismatch for %s: expected %s, got no matching field",
                                             child_path,
-                                            field.second.ToString());
+                                            child.second.ToString());
             }
-            CheckArrowType(field.second, *match->second, child_path);
-            actual_types.erase(match);
+            const auto index = match->second;
+            CheckArrowType(child.second,
+                           actual_fields[index].second,
+                           *field.type()->field(NumericCast<int>(index)),
+                           child_path);
+            actual_positions.erase(match);
         }
-        if (!actual_types.empty()) {
+        if (!actual_positions.empty()) {
             throw InvalidInputException("BigQuery schema mismatch for %s: expected %s, got %s",
                                         path,
                                         expected.ToString(),
@@ -168,6 +208,7 @@ static void CheckArrowType(const LogicalType &expected, const LogicalType &actua
 static void BindArrowOutput(ClientContext &context,
                             const TableFunctionInitInput &input,
                             const BigqueryScanBindData &bind_data,
+                            const arrow::Schema &session_schema,
                             BigqueryScanGlobalState &state) {
     ArrowSchemaWrapper schema;
     state.factory->GetSchema(schema.arrow_schema);
@@ -220,7 +261,10 @@ static void BindArrowOutput(ClientContext &context,
             }
             state.arrow_table.AddColumn(physical_index, std::move(arrow_type), name);
         }
-        CheckArrowType(expected, state.arrow_table.GetTypes()[physical_index], path);
+        CheckArrowType(expected,
+                       state.arrow_table.GetTypes()[physical_index],
+                       *session_schema.field(NumericCast<int>(physical_index)),
+                       path);
         physical_columns.push_back(physical_index);
     }
 
@@ -319,7 +363,7 @@ unique_ptr<GlobalTableFunctionState> BigqueryScanFunction::BigqueryScanInitGloba
     gstate->estimated_row_count = MaxValue<int64_t>(0, bq_arrow_reader->GetEstimatedRowCount());
 
     try {
-        BindArrowOutput(context, input, bind_data, *gstate);
+        BindArrowOutput(context, input, bind_data, *bq_arrow_reader->GetSchema(), *gstate);
     } catch (const InvalidInputException &) {
         if (bind_data.bq_table_entry) {
             bind_data.bq_table_entry->Cast<BigqueryTableEntry>().MarkSchemaStale();

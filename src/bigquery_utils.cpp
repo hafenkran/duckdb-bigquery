@@ -465,7 +465,9 @@ void BigqueryUtils::GetArrowResultColumns(ClientContext &context,
         auto &return_type = return_types[idx++];
         // Preserve GEOMETRY types from source_columns, as Arrow schema stores them as VARCHAR
         // For other types, keep the Arrow schema types (they are correct)
-        if (src_type.id() == LogicalTypeId::GEOMETRY) {
+        // Lists and records can contain GEOMETRY at any depth.
+        if (src_type.id() == LogicalTypeId::GEOMETRY || src_type.id() == LogicalTypeId::LIST ||
+            src_type.id() == LogicalTypeId::STRUCT) {
             return_type = src_type;
         }
         // Propagate aliases for all types
