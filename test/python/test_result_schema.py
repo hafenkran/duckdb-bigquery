@@ -16,9 +16,10 @@ def row(*values):
 
 
 class LocalSchemaResults(LocalBigQuery):
-    def __init__(self, batch=None, metadata=None, rest_response=None):
+    def __init__(self, batch=None, metadata=None, rest_response=None, *, session_schema=None):
         super().__init__()
-        self.batch = batch
+        self.batches = [] if batch is None else [batch]
+        self.session_schema = session_schema
         self.metadata = iter(metadata or ())
         self.rest_response = rest_response
 
@@ -40,27 +41,60 @@ class LocalSchemaResults(LocalBigQuery):
 
     def create_session(self, request, context):
         session = super().create_session(request, context)
+        schema = self.session_schema if self.session_schema is not None else self.batches[0].schema
         for name in request.read_session.read_options.selected_fields:
-            if name not in self.batch.schema.names:
+            if name not in schema.names:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"Unknown selected field: {name}")
-        session.arrow_schema.serialized_schema = self.batch.schema.serialize().to_pybytes()
+        session.arrow_schema.serialized_schema = schema.serialize().to_pybytes()
         return session
 
     def read_rows(self, request, context):
         self.grpc_requests.append(("ReadRows", request))
-        output = pa.BufferOutputStream()
-        with pa.ipc.new_stream(output, self.batch.schema) as writer:
-            writer.write_batch(self.batch)
-        yield types.ReadRowsResponse(
-            row_count=self.batch.num_rows,
-            arrow_record_batch={
-                "serialized_record_batch": output.getvalue().to_pybytes(),
-                "row_count": self.batch.num_rows,
-            },
-        )
+        for batch in self.batches:
+            output = pa.BufferOutputStream()
+            with pa.ipc.new_stream(output, batch.schema) as writer:
+                writer.write_batch(batch)
+            yield types.ReadRowsResponse(
+                row_count=batch.num_rows,
+                arrow_record_batch={
+                    "serialized_record_batch": output.getvalue().to_pybytes(),
+                    "row_count": batch.num_rows,
+                },
+            )
 
 
 class ResultSchemaTests(unittest.TestCase):
+    def test_first_arrow_batch_must_match_read_session(self):
+        session_schema = pa.schema([("answer", pa.int64())])
+        batch = pa.record_batch([pa.array([1.0], type=pa.float64())], names=["answer"])
+        with LocalSchemaResults(batch, session_schema=session_schema) as service:
+            result = service.run_sql(service.attach_sql() + f"SELECT answer FROM guarded.{DATASET}.target;")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertRegex(result.stderr, r"schema mismatch.*target.*expected answer: int64.*got answer: double")
+        self.assertNotIn("4607182418800017408", result.stdout)
+        self.assertEqual([method for method, _ in service.grpc_requests], ["CreateReadSession", "ReadRows"])
+
+    def test_first_arrow_batch_rejects_reordered_session_fields(self):
+        session_schema = pa.schema([("cost", pa.int64()), ("units", pa.int64())])
+        batch = pa.record_batch([[3], [99]], names=["units", "cost"])
+        metadata = [[field("cost"), field("units")]]
+        with LocalSchemaResults(batch, metadata, session_schema=session_schema) as service:
+            result = service.run_sql(service.attach_sql() + f"SELECT cost, units FROM guarded.{DATASET}.target;")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertRegex(result.stderr, r"schema mismatch.*target.*expected cost: int64")
+        self.assertNotIn('"cost":3', result.stdout)
+
+    def test_only_first_arrow_batch_schema_is_checked(self):
+        first = pa.record_batch([[1]], names=["answer"])
+        with LocalSchemaResults(first) as service:
+            # Change only the name so the second batch still has the same physical layout.
+            service.batches.append(pa.record_batch([[2]], names=["renamed"]))
+            result = service.run_sql(service.attach_sql() + f"SELECT answer FROM guarded.{DATASET}.target;")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"answer":1', result.stdout)
+        self.assertIn('"answer":2', result.stdout)
+        self.assertEqual([method for method, _ in service.grpc_requests], ["CreateReadSession", "ReadRows"])
+
     def test_cached_schema_recovers_from_type_change_and_removed_column(self):
         batch = pa.record_batch([pa.array([1.0], type=pa.float64())], names=["answer"])
         current_schema = [field("answer", "FLOAT")]
