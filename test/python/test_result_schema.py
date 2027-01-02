@@ -63,6 +63,16 @@ class LocalSchemaResults(LocalBigQuery):
             )
 
 
+def nested_places(shape_type):
+    shape = pa.field("shape", pa.string(), metadata={b"sqlType": b"GEOGRAPHY"})
+    record = pa.struct([shape, pa.field("label", pa.string())])
+    values = pa.array([[{"shape": "POINT (1 2)", "label": "test"}]], type=pa.list_(record))
+    batch = pa.record_batch([values], names=["places"])
+    children = [field("label", "STRING"), field("shape", shape_type)]
+    metadata = [[field("places", "RECORD", mode="REPEATED", fields=children)]]
+    return LocalSchemaResults(batch, metadata)
+
+
 class ResultSchemaTests(unittest.TestCase):
     def test_cached_string_recovers_from_geography_change(self):
         geography = pa.field("shape", pa.string(), metadata={b"ARROW:extension:name": b"google:sqlType:geography"})
@@ -81,18 +91,24 @@ class ResultSchemaTests(unittest.TestCase):
         self.assertEqual([method for method, _ in service.grpc_requests], ["CreateReadSession"] * 2 + ["ReadRows"])
 
     def test_nested_geography_change_follows_reordered_fields(self):
-        shape = pa.field("shape", pa.string(), metadata={b"sqlType": b"GEOGRAPHY"})
-        record = pa.struct([shape, pa.field("label", pa.string())])
-        values = pa.array([[{"shape": "POINT (1 2)", "label": "test"}]], type=pa.list_(record))
-        batch = pa.record_batch([values], names=["places"])
-        children = [field("label", "STRING"), field("shape", "STRING")]
-        metadata = [[field("places", "RECORD", mode="REPEATED", fields=children)]]
-        with LocalSchemaResults(batch, metadata) as service:
+        with nested_places("STRING") as service:
             result = service.run_sql(
                 service.attach_sql() + f"SELECT places FROM bigquery_scan('guarded', '{DATASET}.target');"
             )
         self.assertRegex(result.stderr, r"schema mismatch.*places\[\]\.shape.*expected VARCHAR.*got GEOGRAPHY")
         self.assertEqual([method for method, _ in service.grpc_requests], ["CreateReadSession"])
+
+    def test_nested_geography_returns_geometry(self):
+        with nested_places("GEOGRAPHY") as service:
+            result = service.run_sql(
+                service.attach_sql()
+                + "SELECT typeof(places[1].shape) AS kind, CAST(places[1].shape AS VARCHAR) AS shape, "
+                + f"places[1].label AS label FROM bigquery_scan('guarded', '{DATASET}.target');"
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("\"kind\":\"GEOMETRY('OGC:CRS84')\"", result.stdout)
+        self.assertRegex(result.stdout, r'"shape":"POINT\s*\(1 2\)"')
+        self.assertIn('"label":"test"', result.stdout)
 
     def test_first_arrow_batch_must_match_read_session(self):
         session_schema = pa.schema([("answer", pa.int64())])
